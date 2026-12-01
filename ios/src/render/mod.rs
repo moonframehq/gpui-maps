@@ -141,6 +141,11 @@ pub mod compact;
 #[allow(dead_code)]
 #[path = "../../../src/render/kept.rs"]
 pub mod kept;
+// The mesh half of a basemap bake as bytes; `kept.rs` names its types.
+// No bake worker runs here.
+#[allow(dead_code)]
+#[path = "../../../src/render/bake_transfer.rs"]
+pub mod bake_transfer;
 // The instance `gpu.rs`'s circle pipeline is built over. The shell draws no
 // overlay sources yet, so nothing here makes circles.
 #[allow(dead_code)]

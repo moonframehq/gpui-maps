@@ -57,7 +57,9 @@ version = 2
 yanked = "warn"
 # Each ignore names the crate that brings the advisory in and why it does
 # not reach this library's users. Our own direct dependencies carry no
-# advisory: fix those by upgrading, never by adding a line here.
+# advisory that has a fixed release: fix those by upgrading, never by adding
+# a line here. The one exception is chrono below (unmaintained, no fix, and
+# also transitive).
 ignore = [
     # Unmaintained, and only inside GPUI, which this library is built on:
     # they go when GPUI replaces them.
@@ -67,6 +69,11 @@ ignore = [
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser: unmaintained; via fontdb (GPUI's and usvg's font loading)" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz: unmaintained; via usvg (GPUI's SVG icons)" },
     { id = "RUSTSEC-2026-0374", reason = "basic-toml: unmaintained; build-time only, via the askama_derive proc-macro" },
+    # chrono has no maintained release and no fix. arrow and parquet
+    # (GeoParquet) depend on it, so dropping our own uses (the local UTC
+    # offset, the public OMM epoch type) would not clear this; moving those
+    # to `time` or `jiff` is a breaking change for a later minor version.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no successor release; via arrow/parquet, ferrostar, sgp4 and our OMM epoch type" },
     # lru < 0.18.2 frees a node before unlinking it when a key's Drop
     # panics in pop(). Our own lru is 0.18; glyphon 0.12 still holds 0.16
     # with plain-data glyph keys, whose Drop cannot panic.
