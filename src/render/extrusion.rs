@@ -1153,38 +1153,104 @@ pub fn tessellate_extrusions(plan: &PaintPlan) -> ExtrusionMesh {
 /// rounded to the MVT unit grid like every other.
 #[must_use]
 pub fn tessellate_extrusions_on_grid(plan: &PaintPlan, granularity: u32) -> ExtrusionMesh {
-    let grid = GlobeGrid::new(granularity);
-    let mut scratch = Scratch {
-        tess: FillTessellator::new(),
-        ring: Vec::new(),
-        roof: VertexBuffers::new(),
-        roof_failures: 0,
-        subdivide: crate::render::subdivide::SubdivideScratch::default(),
-        crossings: Vec::new(),
-    };
-    let mut chunks = Vec::new();
-    let mut chunk: Option<ChunkBuilder> = None;
-    for (group, row, geometry) in extrusion_ops(plan) {
-        if chunk.as_ref().is_some_and(|c| c.rows == MAX_ROWS_PER_CHUNK) {
-            chunks.push(chunk.take().expect("checked").finish());
-        }
-        let c = chunk.get_or_insert_with(ChunkBuilder::default);
-        let row_index = c.rows as u16;
-        c.rows += 1;
-        c.table.extend(table_texels(row));
-        c.enter_group(group);
-        let tone = tone_key(geometry, row);
-        let feature_grid = GlobeGrid::for_feature(grid, geometry);
-        append_roof(c, geometry, row_index, tone, feature_grid, &mut scratch);
-        if row.height_from > row.base_from || row.height_to > row.base_to {
-            append_walls(c, geometry, row_index, tone, feature_grid, &mut scratch.crossings);
-        }
-        c.close_span();
+    let mut job = ExtrusionTessellation::on_grid(granularity);
+    let done = job.step(plan, &|| false);
+    debug_assert!(done, "a step that never yields runs every feature");
+    job.finish()
+}
+
+/// [`tessellate_extrusions`] in steps, for a caller that must share its
+/// thread's time (the web shell's frame): [`Self::step`] tessellates
+/// features in plan order until `should_yield` says stop (polled between
+/// features, never before a step's first), and [`Self::finish`] closes the
+/// mesh. One feature at a time in the same order through the same
+/// scratch, so the mesh is the one-call mesh, byte for byte;
+/// [`tessellate_extrusions_on_grid`] is this run without yielding.
+pub struct ExtrusionTessellation {
+    grid: Option<GlobeGrid>,
+    scratch: Scratch,
+    chunks: Vec<ExtrusionChunk>,
+    chunk: Option<ChunkBuilder>,
+    /// The next index into the plan's ops to look at.
+    next_op: usize,
+}
+
+impl ExtrusionTessellation {
+    /// No grid: [`tessellate_extrusions`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::on_grid(1)
     }
-    chunks.extend(chunk.map(ChunkBuilder::finish));
-    let mut mesh = ExtrusionMesh { chunks, roof_failures: scratch.roof_failures, height_grid: HeightGrid::default() };
-    mesh.height_grid = HeightGrid::from_mesh(&mesh);
-    mesh
+
+    /// [`tessellate_extrusions_on_grid`]'s `granularity`.
+    #[must_use]
+    pub fn on_grid(granularity: u32) -> Self {
+        Self {
+            grid: GlobeGrid::new(granularity),
+            scratch: Scratch {
+                tess: FillTessellator::new(),
+                ring: Vec::new(),
+                roof: VertexBuffers::new(),
+                roof_failures: 0,
+                subdivide: crate::render::subdivide::SubdivideScratch::default(),
+                crossings: Vec::new(),
+            },
+            chunks: Vec::new(),
+            chunk: None,
+            next_op: 0,
+        }
+    }
+
+    /// Tessellates the plan's next extrusion features until `should_yield`
+    /// returns true between two of them. Returns whether the plan is done.
+    /// Every call must pass the same `plan`.
+    pub fn step(&mut self, plan: &PaintPlan, should_yield: &dyn Fn() -> bool) -> bool {
+        let mut first = true;
+        while self.next_op < plan.ops.len() {
+            let PaintOp::Extrusion { group, row, geometry } = &plan.ops[self.next_op] else {
+                self.next_op += 1;
+                continue;
+            };
+            if !first && should_yield() {
+                return false;
+            }
+            first = false;
+            self.next_op += 1;
+            let (group, geometry) = (*group, &**geometry);
+            if self.chunk.as_ref().is_some_and(|c| c.rows == MAX_ROWS_PER_CHUNK) {
+                self.chunks.push(self.chunk.take().expect("checked").finish());
+            }
+            let c = self.chunk.get_or_insert_with(ChunkBuilder::default);
+            let row_index = c.rows as u16;
+            c.rows += 1;
+            c.table.extend(table_texels(row));
+            c.enter_group(group);
+            let tone = tone_key(geometry, row);
+            let feature_grid = GlobeGrid::for_feature(self.grid, geometry);
+            append_roof(c, geometry, row_index, tone, feature_grid, &mut self.scratch);
+            if row.height_from > row.base_from || row.height_to > row.base_to {
+                append_walls(c, geometry, row_index, tone, feature_grid, &mut self.scratch.crossings);
+            }
+            c.close_span();
+        }
+        true
+    }
+
+    /// The mesh, once [`Self::step`] returned true.
+    #[must_use]
+    pub fn finish(self) -> ExtrusionMesh {
+        let Self { scratch, mut chunks, chunk, .. } = self;
+        chunks.extend(chunk.map(ChunkBuilder::finish));
+        let mut mesh = ExtrusionMesh { chunks, roof_failures: scratch.roof_failures, height_grid: HeightGrid::default() };
+        mesh.height_grid = HeightGrid::from_mesh(&mesh);
+        mesh
+    }
+}
+
+impl Default for ExtrusionTessellation {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Recomputes every chunk's table from the plan's Extrusion ops, in order. The vertices are untouched.
@@ -2801,5 +2867,33 @@ mod tests {
                 elapsed.as_secs_f64() * 1e3,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod stepped_tests {
+    use super::*;
+
+    /// [`ExtrusionTessellation`] stepped one feature at a time gives the
+    /// one-call mesh, on a dense real tile with Liberty's buildings.
+    #[test]
+    fn a_stepped_extrusion_tessellation_is_the_one_call_mesh() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let bytes = std::fs::read(format!("{root}/benches/fixtures/shinjuku_z14.pbf")).expect("vendored Shinjuku tile");
+        let decoded = crate::mvt::decode(bytes).expect("fixture decodes");
+        let style_bytes = std::fs::read(format!("{root}/examples/liberty-style.json")).expect("liberty");
+        let style = crate::style_spec::parse_and_compile(&style_bytes).expect("liberty compiles");
+        let plan = crate::style::match_tile(&decoded, &style, 16);
+        let features = extrusion_ops(&plan).count();
+        assert!(features > 100, "the fixture extrudes buildings at z16 ({features})");
+        let want = tessellate_extrusions(&plan);
+        let mut job = ExtrusionTessellation::new();
+        let mut steps = 1;
+        while !job.step(&plan, &|| true) {
+            steps += 1;
+        }
+        assert_eq!(steps, features, "one feature a step");
+        let got = job.finish();
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
     }
 }

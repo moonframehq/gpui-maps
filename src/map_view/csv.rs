@@ -22,7 +22,19 @@ pub enum CsvInput {
 }
 
 impl CsvInput {
+    /// Reads and parses in a browser: there is no file system, and a URL is
+    /// fetched with the page's `fetch`.
+    #[cfg(target_arch = "wasm32")]
+    async fn load_web(self, options: &CsvOptions) -> Result<CsvSource, CsvError> {
+        match self {
+            Self::Bytes(bytes) => CsvSource::from_bytes(&bytes, options),
+            Self::Path(_) => Err(CsvError::Io("a browser has no local files: pass the bytes or a URL".into())),
+            Self::Url(url) => CsvSource::from_url(&url, options).await,
+        }
+    }
+
     /// Reads and parses, blocking.
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(self, options: &CsvOptions) -> Result<CsvSource, CsvError> {
         match self {
             Self::Bytes(bytes) => CsvSource::from_bytes(&bytes, options),
@@ -87,10 +99,15 @@ impl MapView {
         let name = name.to_string();
         let runtime = self.runtime.clone();
         cx.spawn(async move |entity, cx| {
-            let load = move || input.load(&options);
-            let csv = match &runtime {
-                Some(runtime) => runtime.spawn_blocking(load).await.map_err(|e| CsvError::Io(e.to_string()))??,
-                None => cx.background_executor().spawn(async move { load() }).await?,
+            #[cfg(target_arch = "wasm32")]
+            let csv = input.load_web(&options).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let csv = {
+                let load = move || input.load(&options);
+                match &runtime {
+                    Some(runtime) => runtime.spawn_blocking(load).await.map_err(|e| CsvError::Io(e.to_string()))??,
+                    None => cx.background_executor().spawn(async move { load() }).await?,
+                }
             };
             let report = csv.report().clone();
             let pushed = entity.update(cx, |view, cx| view.set_source_csv(&name, &csv, &paint, cx));

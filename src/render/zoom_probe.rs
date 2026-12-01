@@ -730,6 +730,21 @@ pub fn frames_csv() -> String {
     out
 }
 
+/// Runs `f`, and while the probe is on charges its wall time to the
+/// current frame as extra time under `name` (by convention `off_*`). For work that runs on a
+/// worker natively but on the page's own thread in the browser
+/// (`exec::spawn_blocking` runs in its 8 ms slices), so a native sweep can show
+/// what a browser frame would also have to pay.
+pub(crate) fn timed_offthread<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
+    if !ON.load(Relaxed) {
+        return f();
+    }
+    let t0 = crate::timing::Instant::now();
+    let r = f();
+    note_extra(name, t0.elapsed().as_nanos() as u64);
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

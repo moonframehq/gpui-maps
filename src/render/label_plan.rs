@@ -48,6 +48,15 @@ pub(crate) struct LabelDrawPlan {
     /// quad for an ordinary icon; an SDF one contributes two (halo then
     /// fill) at draw time, so this is a count of instances, not triangles.
     pub(crate) icon_instances: Vec<IconInstance>,
+    /// One per `icon_instances` entry: `DrawnSymbol::fade_tag`, set for an
+    /// overlay symbol, `None` for a basemap one.
+    /// `render::label_fade` matches a tagged icon to last frame's by it.
+    /// Read by `map_view.rs` only; the iOS and web shells fade by hash.
+    #[allow(dead_code)]
+    pub(crate) icon_fade_tags: Vec<Option<u64>>,
+    /// One per `symbol_text` entry, the same tag for the symbol's label.
+    #[allow(dead_code)]
+    pub(crate) text_fade_tags: Vec<Option<u64>>,
     /// Every surviving point-and-viewport label, paired with the clipped
     /// collision box `clip_labels_behind_later_icons` computed for it (or
     /// `None` if nothing clipped it) -- glyphon's own draw list.
@@ -117,16 +126,21 @@ pub(crate) fn label_draw_plan(
         drawn.iter().filter(|symbol| symbol.order.0 == OVERLAY_LAYER_INDEX).map(|symbol| symbol.order.1).collect();
 
     let mut icon_instances = Vec::new();
+    let mut icon_fade_tags = Vec::new();
     let mut symbol_text = Vec::new();
+    let mut text_fade_tags = Vec::new();
     let mut glyph_instances = Vec::new();
     for symbol in drawn {
+        let tag = symbol.fade_tag;
+        icon_fade_tags.extend(std::iter::repeat_n(tag, symbol.icons.len()));
         icon_instances.extend(symbol.icons);
         if let Some(text) = symbol.text {
             symbol_text.push((text, symbol.text_clip));
+            text_fade_tags.push(tag);
         }
         if let Some(run) = symbol.glyphs {
             glyph_instances.extend(run.quads);
         }
     }
-    LabelDrawPlan { icon_instances, symbol_text, glyph_instances, symbols_placed, overlay_sort_keys }
+    LabelDrawPlan { icon_instances, icon_fade_tags, symbol_text, text_fade_tags, glyph_instances, symbols_placed, overlay_sort_keys }
 }

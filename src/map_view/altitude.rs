@@ -25,10 +25,11 @@ use crate::render::altitude_pipeline::{dot_redraw_after_s, AltitudeLook, Altitud
 /// within a frame, otherwise by one delayed wake notifying `handle`'s map
 /// (`wake_at` remembers it; a sooner need replaces a later one, and a
 /// fired one is forgotten). Takes the fields, not the map, so `paint` can
-/// call it while it holds its GPU borrows.
+/// call it while it holds its GPU borrows. The label warm's grace uses it
+/// too, with a `wake_at` of its own.
 pub(super) fn schedule_altitude_redraw(
     wait_s: Option<f64>,
-    wake_at: &mut Option<std::time::Instant>,
+    wake_at: &mut Option<crate::exec::Instant>,
     handle: Option<&gpui::WeakEntity<MapView>>,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
@@ -38,14 +39,14 @@ pub(super) fn schedule_altitude_redraw(
         window.request_animation_frame();
         return AltitudeRedraw::NextFrame;
     }
-    let now = std::time::Instant::now();
+    let now = crate::exec::Instant::now();
     let due = now + std::time::Duration::from_secs_f64(wait_s.min(3_600.0));
     if wake_at.is_none_or(|t| t <= now || due < t) {
         *wake_at = Some(due);
         let entity = super::delayed_wake_target(handle, || window.current_view());
         window
             .spawn(cx, async move |cx| {
-                cx.background_executor().timer(due.saturating_duration_since(std::time::Instant::now())).await;
+                cx.background_executor().timer(due.saturating_duration_since(crate::exec::Instant::now())).await;
                 let _ = cx.update(|win, _cx| {
                     win.on_next_frame(move |_, app_cx| app_cx.notify(entity));
                 });
@@ -140,7 +141,7 @@ impl MapView {
     /// The scene clock read now: the clock's time, or wall UTC.
     pub(super) fn read_scene_clock(&self) -> f64 {
         match self.scene_clock {
-            Some(clock) => clock.at(std::time::Instant::now()),
+            Some(clock) => clock.at(crate::timing::Instant::now()),
             None => SceneClock::realtime().anchor_scene_unix,
         }
     }

@@ -1232,7 +1232,9 @@ mod tests {
     /// needs *a* source to be constructed.
     struct UnusedTileSource;
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl crate::tile_source::TileSource for UnusedTileSource {
         async fn fetch(&self, _tile: crate::geo::TileId) -> anyhow::Result<Option<Vec<u8>>> {
             anyhow::bail!("UnusedTileSource never actually fetches")

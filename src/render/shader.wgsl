@@ -755,6 +755,44 @@ fn vs_compact_stroke(input: CompactStrokeInput) -> VertexOutput {
     return vertex_main(v);
 }
 
+/// A split basemap tile's REST vertex (`render::compact::TableVertex`),
+/// 28 bytes: what neither compact body takes (dashes, off-grid cuts).
+struct CompactTableInput {
+    /// The 92-byte vertex's own `position`, f32 (off the grid for a cut).
+    @location(0) position: vec2<f32>,
+    @location(1) normal: vec2<f32>,
+    @location(2) line_distance: f32,
+    @location(3) line_progress: f32,
+    /// LINEAR texel index of the entry in `tile_paint_table`: colour from,
+    /// colour to, `(half width from, to, half gap from, to)`,
+    /// `(is_stroke, 0, 0, 0)`, `dash_runs`.
+    @location(4) paint: u32,
+}
+
+/// Rebuilds exactly the `VertexInput` the 92-byte vertex carried -- the
+/// per-vertex fields from the attributes, the per-class ones from the
+/// table, all f32 bit for bit -- and runs `vertex_main` on it. Nothing is
+/// a literal, so the compiler sees the same opaque inputs as the 92-byte
+/// draw (see `vs_compact_stroke` on fast math). No new varyings.
+@vertex
+fn vs_compact_table(input: CompactTableInput) -> VertexOutput {
+    let widths = tile_table_texel(input.paint + 2u);
+    var v: VertexInput;
+    v.position = input.position;
+    v.normal = input.normal;
+    v.color = tile_table_texel(input.paint);
+    v.is_stroke = tile_table_texel(input.paint + 3u).x;
+    v.half_width_px = widths.x;
+    v.color_to = tile_table_texel(input.paint + 1u);
+    v.half_width_px_to = widths.y;
+    v.gap_half_px = widths.z;
+    v.gap_half_px_to = widths.w;
+    v.line_distance = input.line_distance;
+    v.dash_runs = tile_table_texel(input.paint + 4u);
+    v.line_progress = input.line_progress;
+    return vertex_main(v);
+}
+
 /// One instanced circle (`render::circles::CircleInstance`): the centre in
 /// the draw's lyon units, the radius in logical pixels, and a paint index
 /// into the table at group 2 binding 0 (addressed like `vs_compact`'s).
@@ -2319,7 +2357,8 @@ fn vs_mask_compact(@location(0) pos: vec2<i32>) -> @builtin(position) vec4<f32> 
     return vec4<f32>(position * mask_draw.scale + mask_draw.offset, 0.0, 1.0);
 }
 
-/// The 88-byte `Vertex`'s `position` (offset 0), for the legacy body.
+/// The 92-byte `Vertex`'s `position` (offset 0), for an unsplit tile, and
+/// the 28-byte `TableVertex`'s (also offset 0) for a split tile's rest body.
 @vertex
 fn vs_mask_legacy(@location(0) position: vec2<f32>) -> @builtin(position) vec4<f32> {
     return vec4<f32>(position * mask_draw.scale + mask_draw.offset, 0.0, 1.0);

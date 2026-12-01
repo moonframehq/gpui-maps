@@ -38,8 +38,8 @@ type_complexity = "allow"
 [dependencies]
 gpui-maps = { path = "..", default-features = false }
 gpui = { package = "gpui-pre", version = "=0.3.12" }
-gpui-component = "=0.9.1"
-gpui-kit-assets = "=0.9.1"
+gpui-component = "=0.10.0"
+gpui-kit-assets = "=0.10.0"
 gpui-agentic-http = { path = "../gpui-agentic-http" }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

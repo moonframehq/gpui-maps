@@ -101,6 +101,35 @@ pub mod symbol_line;
 // and `render::alloc`, both included below, reach the clock through here.
 #[path = "../../src/timing.rs"]
 pub mod timing;
+// The names of the engine's `src/exec.rs` that the files included here
+// reach (`crate::exec::...`). Not that file by `#[path]`: its task runtime
+// needs tokio, which this page does not link. Keep the bodies in step with
+// `src/exec.rs`.
+#[allow(dead_code)]
+pub mod exec {
+    pub use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
+    /// `src/exec.rs::sleep_ms`.
+    pub(crate) async fn sleep_ms(ms: i32) {
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let scheduled = web_sys::window()
+                .and_then(|window| window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).ok())
+                .is_some();
+            if !scheduled {
+                let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+            }
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
+
+    /// `src/exec.rs::warn` (this crate also builds natively, for its tests).
+    pub(crate) fn warn(message: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("{message}");
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::warn_1(&message.into());
+    }
+}
 // Pinch distance/midpoint/zoom-delta math, used by `app::install_input_handlers`.
 // Names nothing but floats and tuples, so it needed no `#[allow(dead_code)]`
 // treatment and no wasm-specific rewrite to cross.

@@ -234,7 +234,7 @@ pub fn spawn_sprites(
     map: gpui::WeakEntity<crate::map_view::MapView>,
     sprite: String,
     token: Option<String>,
-    runtime: tokio::runtime::Handle,
+    runtime: crate::exec::RuntimeHandle,
     cx: &mut gpui::App,
 ) {
     let fetch = runtime.spawn(async move {

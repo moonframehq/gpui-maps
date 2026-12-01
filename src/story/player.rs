@@ -30,7 +30,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::exec::Instant;
 
 use anyhow::Context as _;
 
@@ -1322,7 +1323,7 @@ impl LiveStoryPlan {
         let mips = images
             .loaded
             .iter()
-            .map(|l| (Arc::clone(&l.image), Arc::new(crate::story::media::mip_chain(&l.image))))
+            .map(|l| (Arc::clone(&l.image), Arc::new(crate::story::mips::mip_chain(&l.image))))
             .collect();
         let callouts =
             fonts.with_measure(output.pixel_ratio, |measure| callout_tracks(&path, &timeline, &output, &images, viewport, measure));

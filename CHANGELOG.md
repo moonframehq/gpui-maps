@@ -9,6 +9,79 @@ All notable changes to SWAT Maps for GPUI are recorded here. The crates
 follow [Semantic Versioning](https://semver.org); while they are on `0.x`, a
 minor version may break the API (see `docs/versioning.md`).
 
+## 0.9.0
+
+`MapView` in the browser, and a faster engine on every platform.
+
+- **`MapView` runs in the browser** (WebAssembly), inside a gpui web app:
+  the same view and API as on the desktop. Tiles come over the browser's
+  fetch, tasks run on the page's event loop, and the GPU is requested
+  asynchronously, on WebGPU with a WebGL2 fallback. The new `exec` module
+  (`RuntimeHandle`, `spawn_blocking`, `Instant`, `SystemTime`) is the one
+  place that differs: tokio on the desktop, the page in the browser. In the
+  browser, `TileSource` is `async_trait(?Send)`.
+- **Labels:** text halos are drawn in one pass (a visible change: halos are
+  slightly smoother and bounded in width). Labels for the next zoom level
+  are shaped before the camera reaches it, and shape-cache hits allocate
+  nothing.
+- **Tiles:** a tile's mesh takes less memory on the CPU (24-byte geometry,
+  a 28-byte vertex, u16 index windows) with the same GPU bytes and the
+  same pixels. Basemap tiles are split on the worker pool and only uploaded
+  on the frame thread.
+- **Browser:** tiles are baked and decoded across frames to a measured
+  frame deadline, the next zoom level is prefetched, the nearest tiles are
+  evicted last, and road names no longer wait for the sprite sheet.
+- **Fixes:** a mesh with more than 65,535 vertices no longer overflows u16
+  indices; a rebake that panicked or keeps failing no longer strands its
+  tile or retries every frame; a halo-id starvation and a face-memo
+  overflow in the label pass.
+- `MapView::screen_point(lon, lat)`: where a place is drawn, on the globe
+  or the flat map, for anchoring a popup to it; `None` when it is hidden or
+  off the view.
+- `CameraEvent::Moved`: emitted after a frame is painted with a new camera
+  (pan, zoom, rotation, animation, resize), so a host can move its popups
+  with the map.
+- `FeaturePaint::max_zoom` (`max-zoom` in GeoJSON properties): an
+  overlay symbol is hidden from that zoom up, as `min_zoom` hides it below.
+  Together they swap one symbol for another by zoom, for example small
+  dots for a zoomed-out fleet and numbered stop pins closer in. A hidden
+  symbol is no longer hit by `feature_at`. **Breaking:** a `FeaturePaint`
+  struct literal without `..Default::default()` must now name `max_zoom`.
+- Faster labels with many identical overlay symbols (a fleet's stop pins):
+  the fade-in and the clipping of labels behind pins now take linear time.
+- Browser bake workers: `bake_pool::set_bake_workers(base_url, count)`
+  moves the expensive half of a basemap tile bake (triangulation and the
+  GPU split) onto Web Workers, so the page keeps drawing while new tiles
+  arrive. The worker files are built from `web-bake-worker/` (`build.sh`)
+  and served from `base_url`. The worker compiles the style JSON: give it
+  with `set_style_json`, `set_style_document` or, for a style compiled by
+  the host, `MapView::set_bake_style_json`. Without the JSON, without
+  workers, or natively, tiles bake as before. A style edited after its
+  JSON was given is detected, and its tiles bake on the page.
+  At a zoom-level crossing, a tile whose paint changes also takes a
+  worker's new mesh, so the page no longer rewrites and re-splits it, and
+  so does a tile whose mesh was evicted and is needed again. The page
+  keeps up to 32 MB of recent tile bytes for this.
+- In the browser, a burst of tile work no longer stalls one frame: the
+  page runs it in slices of at most 8 ms between frames.
+- In the browser, `MapView::set_present_in_scene(false)` draws the map
+  into a WebGPU canvas of its own under gpui's, instead of copying every
+  frame back from the GPU and into gpui's atlas. gpui's canvas is made
+  transparent, so the host's elements still draw over the map; the host
+  must leave the map's area unpainted, and call `set_hidden` when it stops
+  showing the map. In a browser this call did nothing before. It needs a
+  WebGPU device for the map, a browser with
+  `GPUCanvasContext.getConfiguration`, and a gpui whose web canvas can be
+  transparent: gpui-pre-web 0.3.12 ignores `set_background_appearance`,
+  and gpui-pre-wgpu 0.3.12 never picks a premultiplied canvas on WebGPU.
+  Without all of these the map keeps drawing as an image in gpui's scene,
+  as before, and says why once on the console.
+
+Known limitations in the browser: labels use the bundled Noto Sans Latin
+only (no system fonts), so CJK and Thai labels do not draw yet; tile decoding
+still runs on the page's main thread, in slices between frames, so a zoom
+that loads many tiles at once takes longer to fill in.
+
 ## 0.8.1
 
 For hosts that draw their own pins, lines and buttons over the map.

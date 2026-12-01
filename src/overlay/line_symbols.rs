@@ -997,6 +997,7 @@ mod placement_tests {
             text: None,
             text_box: None,
             text_clip: None,
+            fade_tag: None,
             text_clip_behind_icons: true,
         }
     }

@@ -760,19 +760,19 @@ mod probe {
             w.push(ix.get(4).map_or(1.0, |i| f[*i]));
         }
         let ends: Vec<[f64; 2]> = o.iter().chain(&d).copied().collect();
-        let t = std::time::Instant::now();
+        let t = crate::exec::Instant::now();
         let r = std::env::var("GPUI_MAP_FLOW_PROBE_KM").ok().and_then(|v| v.parse::<f64>().ok()).map_or_else(|| auto_radius_m(&ends, 40.0), |km| km * 1000.0);
         let ns: Vec<usize> = std::env::var("GPUI_MAP_FLOW_PROBE_NS").ok().map_or_else(|| vec![500, 1000, 2000, 3000, 5000, 8000], |v| v.split(',').filter_map(|n| n.parse().ok()).collect());
         let detour: f64 = std::env::var("GPUI_MAP_FLOW_PROBE_DETOUR").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
         let auto_ms = t.elapsed().as_secs_f64() * 1e3;
-        let t = std::time::Instant::now();
+        let t = crate::exec::Instant::now();
         let g = OdGrid::build(&o, &d, Some(&w), OdOptions { radius_m: r, reference_lat: None });
         println!("{} rows, radius {r} m (auto in {auto_ms:.0} ms): {} cells, {} pairs, aggregated in {:.0} ms", o.len(), g.cells.len(), g.pairs.len(), t.elapsed().as_secs_f64() * 1e3);
         for n in ns {
             let pairs: Vec<&OdPair> = g.pairs.iter().take(n).collect();
             let edges: Vec<PathEdge> = pairs.iter().map(|q| PathEdge { from: g.cells[q.from as usize].centroid, to: g.cells[q.to as usize].centroid }).collect();
             let weights: Vec<f64> = pairs.iter().map(|q| q.weight).collect();
-            let t = std::time::Instant::now();
+            let t = crate::exec::Instant::now();
             let out = bundle_paths_loaded(&edges, &weights, PathBundlingParams { samples: 32, max_detour: detour, ..Default::default() });
             let segments: usize = out.iter().map(|p| p.points.len().saturating_sub(1)).sum();
             let ms = t.elapsed().as_secs_f64() * 1e3;

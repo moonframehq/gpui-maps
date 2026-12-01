@@ -8,6 +8,7 @@ pub mod attribution;
 /// one derivation of the Mapbox `composite` tile URL -- shared by native,
 /// iOS and the browser. See the module doc.
 pub mod basemap;
+pub mod bake_pool;
 /// Keyless basemaps over OpenFreeMap: `basemaps::load(Basemap::StreetsLight)`.
 pub mod basemaps;
 pub mod brand_mark;
@@ -33,6 +34,10 @@ pub mod map_view;
 /// Off macOS, and on it with `MapView::set_present_in_scene`: the map's
 /// frames shown as images in gpui's scene.
 pub(crate) mod offscreen_presenter;
+/// In a browser, with `MapView::set_present_in_scene(false)`: the map in a
+/// canvas of its own under gpui's, with no read-back.
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod web_layer;
 pub mod mvt;
 pub mod projection;
 /// Satellites: CelesTrak OMM parsing, the drawn catalogue and SGP4
@@ -122,6 +127,9 @@ pub mod fetch_policy;
 /// drop-on-retarget, shared by the phone and browser shells. See the
 /// module doc.
 pub mod fetch_queue;
+/// The async runtime handle the engine spawns on: tokio natively, the page's
+/// event loop on wasm32. See the module doc.
+pub mod exec;
 /// The one monotonic clock. `std::time::Instant::now()` compiles for
 /// `wasm32-unknown-unknown` and panics when it is called, so every engine
 /// module a browser or a phone compiles goes through here instead.

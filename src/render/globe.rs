@@ -981,6 +981,30 @@ pub(crate) fn project_world_to_screen_on_frame(
     WorldProjector::new(camera, anchors).project(world)
 }
 
+/// [`project_world_to_screen_on_frame`] for one world point asked from
+/// OUTSIDE a frame (`MapView::screen_point`): there is no frame value to
+/// borrow, so it builds its own, once per query, with the uncounted
+/// [`build_globe_frame`] (as the pick does), so a host querying per frame
+/// does not show up in `globe_frame_calls`. Here rather than in
+/// `map_view.rs`, which keeps its `globe_frame` call sites to the two
+/// `paint_calls_globe_frame_exactly_once_and_before_its_tile_loops` names.
+///
+/// With the globe on, `world.0` is moved to the world copy nearest the
+/// camera first: a place just across the antimeridian is drawn next to the
+/// centre, not a world away from it. The plain flat map (globe off) draws
+/// one world, so there the point stays where it is.
+///
+/// Unused in the iOS shell, which includes this file but not `MapView`.
+#[must_use]
+#[allow(dead_code)] // the iOS shell compiles this file on any host
+pub(crate) fn project_world_outside_frame(camera: &Camera, globe_enabled: bool, world: (f64, f64)) -> Option<(f32, f32)> {
+    let size = f64::from(WORLD_SIZE);
+    let x = if globe_enabled { world.0 + ((camera.world_center_f64().x - world.0) / size).round() * size } else { world.0 };
+    let frame = build_globe_frame(camera).with_globe_enabled(globe_enabled);
+    let anchors = GlobeAnchors::new(&frame);
+    project_world_to_screen_on_frame(camera, &anchors, (x, world.1))
+}
+
 /// [`project_world_to_screen_on_frame`] for many points: the f64
 /// view-projection matrix and the z0 tile's anchors are built once, in
 /// [`Self::new`], rather than once per point. The same arithmetic, so a

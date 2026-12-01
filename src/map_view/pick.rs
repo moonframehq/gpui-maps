@@ -306,9 +306,9 @@ pub(super) mod tests {
 
     /// Lets layer `id`'s off-thread pick index land; bounded at 20 s.
     pub(in crate::map_view) fn wait_for_arc_index(view: &Entity<MapView>, cx: &mut VisualTestContext, id: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = crate::exec::Instant::now() + std::time::Duration::from_secs(20);
         while !view.read_with(cx, |v, _| v.arc_layer_pickable(id)) {
-            assert!(std::time::Instant::now() < deadline, "the arc index for {id} did not land in 20 s");
+            assert!(crate::exec::Instant::now() < deadline, "the arc index for {id} did not land in 20 s");
             cx.run_until_parked();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

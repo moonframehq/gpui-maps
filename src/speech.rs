@@ -134,7 +134,7 @@ mod imp {
         /// When the last prompt was handed over and whether the synthesizer
         /// has been seen speaking it since: a prompt it never starts is
         /// logged by [`Self::poll`], never silently dropped.
-        pending: Option<(std::time::Instant, bool)>,
+        pending: Option<(crate::exec::Instant, bool)>,
         /// A prompt is waiting behind the one playing ([`super::speak_queues`]).
         queued: bool,
     }
@@ -306,7 +306,7 @@ mod imp {
                 utterance.setVoice(self.voice.as_deref());
                 self.synth.speakUtterance(&utterance);
             }
-            self.pending = Some((std::time::Instant::now(), false));
+            self.pending = Some((crate::exec::Instant::now(), false));
         }
 
         /// Silence whatever is being said, at once. On iOS the audio session
@@ -375,7 +375,8 @@ mod imp {
             AVAudioSessionSetActiveOptions,
         };
         use std::sync::mpsc::{channel, Receiver, Sender};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+        use crate::exec::Instant;
 
         /// How long after `speak` the session is held regardless of what
         /// `isSpeaking` says: the synthesizer can report idle for a moment
@@ -535,7 +536,7 @@ mod tests {
     fn a_speaker_says_test_and_returns() {
         let mut speaker = Speaker::new();
         println!("[voice] picked: {}", speaker.voice_name().as_deref().unwrap_or("(system default)"));
-        let started = std::time::Instant::now();
+        let started = crate::exec::Instant::now();
         speaker.speak("Test");
         assert!(started.elapsed() < std::time::Duration::from_millis(500), "speak must not block");
         speaker.speak("Test, interrupted");

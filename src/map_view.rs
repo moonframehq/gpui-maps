@@ -30,7 +30,8 @@ pub use geoparquet::{GeoParquetInput, GeoParquetStreamStats};
 pub use altitude::{AltitudePointState, AltitudePositions, SceneClock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::exec::Instant;
 
 use gpui::{
     Bounds, ElementId, Entity, GlobalElementId, InspectorElementId, LayoutId, Pixels, Point,
@@ -58,10 +59,21 @@ pub use crate::overlay::host::LiveSample;
 use crate::camera_control::{wrap_lon, CameraIntent, KEYBOARD_PITCH_STEP, KEYBOARD_ROTATE_STEP, MAX_ZOOM, MIN_ZOOM};
 
 const FAILED_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Failed pool rebakes of one (tile, zoom) before it is parked
+/// (`MapView::rebake_failures`): one retry, for a panic that came from a
+/// state that has since moved on, then the tile keeps what it has.
+const REBAKE_FAILURE_LIMIT: u8 = 2;
 /// How often a trip's background timer checks whether `paint` has run
 /// the navigation frame lately, and runs it if not (a hidden or covered
 /// window). See `MapView::ensure_nav_ticker`.
 const NAV_BACKGROUND_TICK: Duration = Duration::from_millis(250);
+
+/// How long past the end of the label warm's grace its wake comes: a timer
+/// that fires a little early would draw a frame that still holds the warm.
+/// More than a 60 Hz frame, so the wake is always a timer, never the next
+/// frame (`altitude::schedule_altitude_redraw`).
+const LABEL_WARM_WAKE_SLACK: Duration = Duration::from_millis(20);
 
 /// Absolute ceiling on tiles selected per frame, independent of how well
 /// pitch/radius math behaves — matches the order of magnitude maplibre-rs
@@ -1164,17 +1176,24 @@ fn pan_inertia_step(inertia: &PanInertia, now: Instant) -> ((f64, f64), bool) {
 /// collapsing them would put an `eprintln!` in the frame loop.
 type BrandMarkAtlasSlot = Option<Option<(wgpu::BindGroup, (u32, u32))>>;
 
+/// The window's own surface for the map: a `CAMetalLayer` on macOS, a
+/// canvas under gpui's in a browser (`web_layer`).
+#[cfg(target_os = "macos")]
+type WindowLayer = crate::render::MapLayer;
+#[cfg(target_arch = "wasm32")]
+type WindowLayer = crate::web_layer::MapLayer;
+
 impl GpuState {
     /// The surface a windowed frame is presented to: the window's layer, once
     /// one is bound. `None` for a GPU made for offscreen frames only
-    /// (`ensure_gpu_headless`) -- and always off macOS, where the map has no
-    /// window surface yet and draws offscreen only.
-    #[cfg(target_os = "macos")]
+    /// (`ensure_gpu_headless`), and on Linux and Windows, where the map has
+    /// no window surface and draws offscreen only.
+    #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
     fn window_surface(&self) -> Option<&wgpu::Surface<'static>> {
-        self.layer.as_ref().map(crate::render::MapLayer::surface)
+        self.layer.as_ref().map(WindowLayer::surface)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn window_surface(&self) -> Option<&wgpu::Surface<'static>> {
         None
     }
@@ -1484,8 +1503,8 @@ struct GpuState {
     dot_mask_rekey: crate::overlay::host::MaskRekey,
     /// The window's layer and surface; `None` for a GPU made without a
     /// window (`ensure_gpu_headless`), which draws only offscreen.
-    #[cfg(target_os = "macos")]
-    layer: Option<crate::render::MapLayer>,
+    #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+    layer: Option<WindowLayer>,
     last_configured_size: Option<(u32, u32)>,
     /// Cached depth texture view, sized to `last_configured_size`. Lives and
     /// dies with `last_configured_size` (both are cleared together at every
@@ -1899,7 +1918,11 @@ impl Drop for CachedTile {
 /// `plan_for`'s doc comment for why the actual tessellation happens there
 /// rather than in `paint`'s mesh-upload loop.
 struct CachedMesh {
-    mesh: crate::render::TileMesh,
+    /// The triangulation in the compact kept form (`render::kept`): 24
+    /// bytes a vertex, its paint read from the plan it was last baked or
+    /// rewritten with. The 92-byte mesh only when that would not give the
+    /// vertices back exactly.
+    mesh: crate::render::kept::KeptMesh,
     ranges: Vec<crate::render::mesh::OpSpan>,
     /// The ranked fill ops of the plan `mesh` was tessellated from
     /// (`style::resolve_plan_with_mask`), which the GPU install turns into
@@ -1913,9 +1936,72 @@ struct CachedMesh {
     /// as `CachedTile::extrusion`. Kept in step with the plan by
     /// [`refresh_extrusion`] on every paint rewrite and splice.
     extrusion: Arc<crate::render::extrusion::ExtrusionMesh>,
+    /// This triangulation's GPU split, made on the blocking pool beside the
+    /// rebake or seeding that produced it ([`CachedMesh::prepare_split`]),
+    /// so `paint`'s upload loop only uploads it. Taken by that upload;
+    /// `None` when the frame thread must split (a mesh changed on the
+    /// frame thread, a first bake, or the split is not used).
+    split: Option<Box<PreparedTileSplit>>,
+}
+
+/// A [`crate::render::kept::PreparedSplit`] and the gated dot-mask ranks it
+/// was made for (`gated_mask_ranks`): a fresh install takes it only for
+/// the same ranks. An in-place paint write reads the split alone, which the
+/// ranks do not change.
+struct PreparedTileSplit {
+    prepared: crate::render::kept::PreparedSplit,
+    ranks: MaskRanksArc,
 }
 
 impl CachedMesh {
+    /// Splits the triangulation for the GPU, for the ranks a frame with the
+    /// map `masked` (or not) would install it with. Pure CPU: runs on the
+    /// blocking pool. Replaces any older split.
+    fn prepare_split(&mut self, masked: bool) {
+        let ranks = gated_mask_ranks(masked, &self.mask);
+        self.split = self.mesh.prepare_split(&self.ranges, &ranks).map(|prepared| Box::new(PreparedTileSplit { prepared, ranks }));
+    }
+
+    /// This mesh as a browser bake worker sends it (`render::bake_transfer`).
+    #[cfg(test)]
+    fn to_transfer(&self, plan: &PaintPlan) -> crate::render::bake_transfer::MeshTransfer {
+        let (kept, indices) = self.mesh.to_transfer();
+        crate::render::bake_transfer::MeshTransfer {
+            kept,
+            indices,
+            ranges: self.ranges.clone(),
+            extrusion: (*self.extrusion).clone(),
+            split: self.split.as_ref().map(|s| s.prepared.clone()),
+            plan_digest: crate::render::bake_transfer::plan_digest(plan),
+        }
+    }
+
+    /// A worker's mesh, with what the page makes from its own plan: the
+    /// kept mesh's paint runs and the mask ranks.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn from_transfer(
+        t: crate::render::bake_transfer::MeshTransfer,
+        plan: &PaintPlan,
+        mask: MaskRanksArc,
+        masked: bool,
+    ) -> Self {
+        let split = t.split.map(|prepared| Box::new(PreparedTileSplit { prepared, ranks: gated_mask_ranks(masked, &mask) }));
+        Self {
+            mesh: crate::render::kept::KeptMesh::from_transfer(t.kept, t.indices, plan),
+            ranges: t.ranges,
+            mask,
+            extrusion: Arc::new(t.extrusion),
+            split,
+        }
+    }
+
+    /// The prepared split for a fresh install with `ranks`, and `None` (the
+    /// split dropped) when it was made for other ranks.
+    fn take_split_for(&mut self, ranks: &MaskRanksArc) -> Option<crate::render::kept::PreparedSplit> {
+        let split = self.split.take()?;
+        (Arc::ptr_eq(&split.ranks, ranks) || *split.ranks == **ranks).then_some(split.prepared)
+    }
+
     /// Whether the tile has anything to draw: flat geometry OR buildings.
     /// A tile whose buildings come from their own source (a buildings-only
     /// PMTiles, say) has an empty flat mesh and must still be uploaded and
@@ -1925,7 +2011,7 @@ impl CachedMesh {
     /// transparent footprint fill in that mesh (`style::mask_footprint_op`,
     /// final-review M1), not through the extrusion mesh.
     fn draws_anything(&self) -> bool {
-        !self.mesh.indices.is_empty() || !self.extrusion.is_empty()
+        !self.mesh.is_empty() || !self.extrusion.is_empty()
     }
 
     /// Accounted bytes this triangulation holds -- the weight both
@@ -1946,6 +2032,7 @@ impl CachedMesh {
             + crate::render::vec_block_bytes::<(u32, crate::overlay::dotgrid::mask_class::MaskRank)>(
                 self.mask.ops.capacity(),
             )
+            + self.split.as_ref().map_or(0, |s| s.prepared.footprint_bytes())
     }
 }
 
@@ -2118,6 +2205,20 @@ impl PlanOutcomeCounts {
     }
 }
 
+/// A symbol plan the label warm baked ahead (`MapView::warm_label_plans`),
+/// for a tile the cover keeps across a crossing: `style::match_tile_symbols`
+/// at the bucket ahead, exactly the call `symbol_plan_at` makes on the
+/// crossing frame. `symbol_plan_at` takes it only for the same display and
+/// cover zoom, the same style (`style_epoch`) and the same decoded tile
+/// (`Arc::ptr_eq`), so it is the plan that frame would have baked.
+struct WarmPlan {
+    display_zoom: u8,
+    cover_zoom: u8,
+    style_epoch: u64,
+    decoded: Arc<DecodedTile>,
+    plan: Arc<style::SymbolPlan>,
+}
+
 /// A prefetched tile's off-thread triangulation, parked in
 /// `MapView::prefetched_meshes` until the camera crosses into the zoom
 /// bucket the tile was baked for and it becomes visible -- at which point
@@ -2256,11 +2357,16 @@ struct BakedWeights {
 /// worker was also meant to be polling other tiles' fetches. Work-stealing
 /// hid it, but the fix is to say what we mean: `spawn_blocking` puts
 /// `decode` + `bake_tile` on the blocking pool, leaving the async workers
-/// free to keep driving the other in-flight fetches.
+/// free to keep driving the other in-flight fetches. In a browser the same
+/// call queues the work in the page's 8 ms slices between frames, and with
+/// bake workers only decode and plans remain on the page.
 async fn fetch_and_bake(
     source: Arc<dyn TileSource>,
+    // `MapView::source_identity`: keys the bytes kept for a worker rebake.
+    source_id: (usize, u64),
     tile: TileId,
     style: Arc<style::Style>,
+    bake_style: Option<crate::bake_pool::StyleSource>,
     bake_zoom: u8,
     tile_units_per_px: f64,
     masked: bool,
@@ -2274,11 +2380,50 @@ async fn fetch_and_bake(
     // counted at issue. See `note_tile_fetch_bytes`.
     #[cfg(feature = "probe")]
     crate::render::note_tile_fetch_bytes(bytes.len());
+    // In a browser with bake workers (`bake_pool`), the mesh half runs on
+    // a worker while the page waits on its event loop; the page then makes
+    // the plans from its own decode. Any failure bakes in place below.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(bake_style) = bake_style.as_ref().filter(|style| crate::bake_pool::takes(style)) {
+        if let Some(sent) = crate::bake_pool::bake(bake_style, &bytes, tile, bake_zoom, masked).await {
+            // Kept for this tile's zoom-crossing rebakes, which a worker
+            // bakes from bytes too (`MapView::spawn_queued_rebakes`).
+            let kept: Arc<[u8]> = Arc::from(bytes.as_slice());
+            // The page's half (decode, plans) runs in the blocking queue's
+            // 8 ms slices, not in the microtask burst before a paint.
+            let (baked, from_worker, data_hash) = crate::exec::spawn_blocking(move || {
+                let decoded = crate::mvt::decode(bytes)?;
+                let data_hash = decoded.data_hash;
+                let subdivision = crate::render::subdivide::Subdivision::for_tile(tile);
+                let transfer = crate::render::bake_transfer::decode(&sent);
+                let (baked, from_worker) =
+                    bake_tile_with_transfer(decoded, &style, bake_zoom, tile_units_per_px, masked, subdivision, transfer);
+                anyhow::Ok((baked, from_worker, data_hash))
+            })
+            .await
+            .map_err(|join_err| anyhow::anyhow!("tile bake task panicked: {join_err}"))??;
+            crate::bake_pool::tile_bytes::keep(source_id, tile, kept, data_hash);
+            if from_worker {
+                crate::bake_pool::note(|s| &mut s.from_worker);
+            } else {
+                // The worker baked another plan: the host edited the style
+                // after giving its JSON. Its tiles bake here from now on.
+                crate::bake_pool::note(|s| &mut s.digest_mismatch);
+                crate::bake_pool::note_style_mismatch(bake_style);
+            }
+            return Ok(Some(baked));
+        }
+        crate::bake_pool::note(|s| &mut s.worker_failed);
+    } else {
+        crate::bake_pool::note(|s| &mut s.in_place);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (bake_style, source_id);
     // Decoding and the whole bake -- filtering, resolving, symbol layout
     // and triangulation -- ALL happen right here, off the UI thread AND
     // off the async workers, before the result ever crosses back. See
     // `bake_tile`.
-    tokio::task::spawn_blocking(move || {
+    crate::exec::spawn_blocking(move || {
         let decoded = crate::mvt::decode(bytes)?;
         // For `GPUI_MAP_DUMP_BAD_NORMALS`, should `bake_tile`'s
         // tessellation log a bad-normal warning. Set HERE, outside
@@ -2294,7 +2439,7 @@ async fn fetch_and_bake(
                 origin: None,
             },
         );
-        Ok::<_, anyhow::Error>(Some(bake_tile(
+        let mut baked = bake_tile(
             decoded,
             &style,
             bake_zoom,
@@ -2307,7 +2452,13 @@ async fn fetch_and_bake(
             // `MapView::basemap_masked` at spawn: classify for the dot
             // mask only while a dot layer relocates.
             masked,
-        )))
+        );
+        // The GPU split too, so the frame thread only uploads the tile.
+        // A next-zoom prefetch is split as well: it is the tile the
+        // crossing it was fetched for uploads.
+        baked.mesh.prepare_split(masked);
+        baked.weights.mesh = weigh_mesh(&baked.mesh);
+        Ok::<_, anyhow::Error>(Some(baked))
     })
     .await
     .map_err(|join_err| anyhow::anyhow!("tile bake task panicked: {join_err}"))?
@@ -2473,22 +2624,9 @@ fn bake_tile(
     subdivision: crate::render::subdivide::Subdivision,
     masked: bool,
 ) -> BakedTile {
-    let tile_match = Arc::new(style::match_tile_static_masked(&decoded, style, masked));
-    let (plan, mask) = style::resolve_plan_with_mask(&decoded, style, &tile_match, bake_zoom);
-    let plan = Arc::new(plan);
-    let symbol_plan = Arc::new(style::match_tile_symbols(&decoded, style, bake_zoom, tile_units_per_px));
-    let (mesh, ranges) = crate::render::tessellate_plan_with_ranges(
-        &plan,
-        MVT_EXTENT,
-        crate::render::mesh::COORD_SCALE,
-        subdivision,
-    );
+    let (tile_match, plan, mask, symbol_plan) = bake_tile_plans(&decoded, style, bake_zoom, tile_units_per_px, masked);
+    let mesh = bake_tile_mesh(&plan, mask, subdivision);
     let decoded = Arc::new(decoded);
-    let extrusion = Arc::new(crate::render::extrusion::tessellate_extrusions(&plan));
-    let mesh = CachedMesh { mesh, ranges, mask: Arc::new(mask), extrusion };
-    // Weighed here, on the worker, for the same reason the bake itself is
-    // here: it is pure CPU work over the tile's own structure and the UI
-    // thread has nothing to add to it. See `BakedTile::weights`.
     let weights = BakedWeights {
         decoded: weigh_decoded(&decoded),
         tile_match: weigh_match(&tile_match),
@@ -2497,6 +2635,94 @@ fn bake_tile(
         mesh: weigh_mesh(&mesh),
     };
     BakedTile { bake_zoom, decoded, tile_match, plan, symbol_plan, mesh, weights }
+}
+
+/// The page half of a worker bake: the plans made here from `decoded`,
+/// the mesh from the worker's `transfer` bytes. The same `BakedTile`
+/// `fetch_and_bake` makes in place, or `None` if the bytes are not a
+/// transfer (the caller then bakes in place).
+#[cfg(test)]
+fn bake_tile_from_transfer(
+    decoded: crate::mvt::DecodedTile,
+    style: &style::Style,
+    bake_zoom: u8,
+    tile_units_per_px: f64,
+    masked: bool,
+    transfer: &[u8],
+) -> Option<BakedTile> {
+    let transfer = crate::render::bake_transfer::decode(transfer)?;
+    let subdivision = crate::render::subdivide::Subdivision::NONE;
+    let (baked, from_worker) =
+        bake_tile_with_transfer(decoded, style, bake_zoom, tile_units_per_px, masked, subdivision, Some(transfer));
+    from_worker.then_some(baked)
+}
+
+/// [`bake_tile_from_transfer`] with the transfer already read, and the
+/// fallback: with no transfer, or one whose plan digest is not the page's
+/// plan's (`render::bake_transfer::plan_digest`), the mesh is baked here
+/// from the page's own plan. Says whether the worker's mesh was used.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn bake_tile_with_transfer(
+    decoded: crate::mvt::DecodedTile,
+    style: &style::Style,
+    bake_zoom: u8,
+    tile_units_per_px: f64,
+    masked: bool,
+    subdivision: crate::render::subdivide::Subdivision,
+    transfer: Option<crate::render::bake_transfer::MeshTransfer>,
+) -> (BakedTile, bool) {
+    let (tile_match, plan, mask, symbol_plan) = bake_tile_plans(&decoded, style, bake_zoom, tile_units_per_px, masked);
+    let transfer = transfer.filter(|t| t.plan_digest == crate::render::bake_transfer::plan_digest(&plan));
+    let from_worker = transfer.is_some();
+    let mesh = match transfer {
+        Some(t) => CachedMesh::from_transfer(t, &plan, mask, masked),
+        None => {
+            let mut mesh = bake_tile_mesh(&plan, mask, subdivision);
+            mesh.prepare_split(masked);
+            mesh
+        }
+    };
+    let decoded = Arc::new(decoded);
+    let weights = BakedWeights {
+        decoded: weigh_decoded(&decoded),
+        tile_match: weigh_match(&tile_match),
+        plan: plan.footprint_bytes(),
+        symbol_plan: symbol_plan.footprint_bytes(),
+        mesh: weigh_mesh(&mesh),
+    };
+    (BakedTile { bake_zoom, decoded, tile_match, plan, symbol_plan, mesh, weights }, from_worker)
+}
+
+/// The plans of a basemap tile bake: the style matched to the tile, the
+/// paint plan and its mask ranks at `bake_zoom`, and the symbol plan. Cheap
+/// next to [`bake_tile_mesh`]; a browser bake worker returns the mesh only,
+/// and the page makes these itself (`agentdocs/spec/web-bake-workers`).
+fn bake_tile_plans(
+    decoded: &crate::mvt::DecodedTile,
+    style: &style::Style,
+    bake_zoom: u8,
+    tile_units_per_px: f64,
+    masked: bool,
+) -> (Arc<style::TileMatch>, Arc<PaintPlan>, MaskRanksArc, Arc<style::SymbolPlan>) {
+    let tile_match = Arc::new(style::match_tile_static_masked(decoded, style, masked));
+    let (plan, mask) = style::resolve_plan_with_mask(decoded, style, &tile_match, bake_zoom);
+    let plan = Arc::new(plan);
+    let symbol_plan = Arc::new(style::match_tile_symbols(decoded, style, bake_zoom, tile_units_per_px));
+    (tile_match, plan, Arc::new(mask), symbol_plan)
+}
+
+/// The mesh of a basemap tile bake from its paint plan: the triangulation
+/// (packed), its op spans, and the extrusions. The expensive part of a
+/// bake, and the part a browser bake worker runs.
+fn bake_tile_mesh(
+    plan: &Arc<PaintPlan>,
+    mask: MaskRanksArc,
+    subdivision: crate::render::subdivide::Subdivision,
+) -> CachedMesh {
+    let (mesh, ranges) =
+        crate::render::tessellate_plan_with_ranges(plan, MVT_EXTENT, crate::render::mesh::COORD_SCALE, subdivision);
+    let extrusion = Arc::new(crate::render::extrusion::tessellate_extrusions(plan));
+    CachedMesh { mesh: crate::render::kept::KeptMesh::pack(mesh, &ranges, plan), ranges, mask, extrusion, split: None }
 }
 
 /// What a rebake decided its tile's TRIANGULATION needs, decided on the
@@ -2528,7 +2754,8 @@ enum RebakedMesh {
     Spliceable,
     /// Nothing to salvage, or nothing resident to salvage FROM: a whole
     /// tile's `render::tessellate_plan_with_ranges`, run here on the pool
-    /// rather than in `paint`.
+    /// rather than in `paint`. In a browser with bake workers, also a paint
+    /// change a worker re-baked whole (`rebake_mesh_on_worker`).
     Retessellated(CachedMesh),
 }
 
@@ -2568,9 +2795,44 @@ struct RebakedTile {
     mesh: RebakedMesh,
     /// `(plan, mesh)` in the units `cache` and `mesh_cache` are budgeted
     /// in, weighed on the worker for the same reason
-    /// [`BakedTile::weights`] is. The mesh half is 0 unless the pool
-    /// actually built one ([`RebakedMesh::Retessellated`]).
+    /// [`BakedTile::weights`] is. The mesh half is 0 unless the pool or a
+    /// bake worker built one ([`RebakedMesh::Retessellated`]).
     weights: (usize, usize),
+}
+
+/// In a browser with bake workers, a zoom-crossing rebake whose paint
+/// changed ([`RebakedMesh::PaintOnly`], [`RebakedMesh::Spliceable`]) takes a
+/// worker's whole new mesh, already split, as
+/// [`RebakedMesh::Retessellated`]: the paint rewrite or splice and the GPU
+/// split (`compact::split_bodies`, `kept::pack_vertices`) were the top page
+/// cost of a wheel zoom with workers on (a 150-route fleet page in the browser). A
+/// worker that fails, or whose plan is not the page's, leaves the outcome
+/// as it was.
+#[cfg(target_arch = "wasm32")]
+async fn rebake_mesh_on_worker(
+    rebaked: &mut RebakedTile,
+    style: &crate::bake_pool::StyleSource,
+    bytes: &[u8],
+    tile: TileId,
+    masked: bool,
+) {
+    if !matches!(rebaked.mesh, RebakedMesh::PaintOnly | RebakedMesh::Spliceable) {
+        return;
+    }
+    let Some(sent) = crate::bake_pool::bake(style, bytes, tile, rebaked.bake_zoom, masked).await else { return };
+    let digest = crate::render::bake_transfer::plan_digest(&rebaked.plan);
+    match crate::render::bake_transfer::decode(&sent).filter(|t| t.plan_digest == digest) {
+        Some(transfer) => {
+            let mesh = CachedMesh::from_transfer(transfer, &rebaked.plan, Arc::clone(&rebaked.mask), masked);
+            rebaked.weights.1 = weigh_mesh(&mesh);
+            rebaked.mesh = RebakedMesh::Retessellated(mesh);
+            crate::bake_pool::note_rebake(|s| &mut s.rebake_from_worker);
+        }
+        // Not banned, unlike a first bake's mismatch: the kept bytes are
+        // the one input this path adds, and a stale copy says nothing about
+        // the style.
+        None => crate::bake_pool::note_rebake(|s| &mut s.rebake_mismatch),
+    }
 }
 
 /// The whole off-UI-thread rebake, as a free function over owned/`Arc`
@@ -2610,8 +2872,15 @@ fn rebake_tile(
     };
     let (plan, mask) = style::resolve_plan_with_mask(&decoded, &style, &matched, bake_zoom);
     let (plan, mask) = (Arc::new(plan), Arc::new(mask));
+    // A whole new triangulation is uploaded whole: split it here, on the
+    // pool, so the frame thread only uploads it.
+    let tessellate = || {
+        let mut mesh = tessellate_cached_mesh(&plan, &mask, subdivision);
+        mesh.prepare_split(masked);
+        mesh
+    };
     let mesh = if needs_mesh {
-        RebakedMesh::Retessellated(tessellate_cached_mesh(&plan, &mask, subdivision))
+        RebakedMesh::Retessellated(tessellate())
     } else if *plan == *old_plan {
         RebakedMesh::Unchanged
     } else if ops_share_geometry_set(&old_plan.ops, &plan.ops) {
@@ -2619,7 +2888,7 @@ fn rebake_tile(
     } else if crate::render::can_splice_changed_ops(&old_plan, &plan) {
         RebakedMesh::Spliceable
     } else {
-        RebakedMesh::Retessellated(tessellate_cached_mesh(&plan, &mask, subdivision))
+        RebakedMesh::Retessellated(tessellate())
     };
     let weights = (
         plan.footprint_bytes(),
@@ -2651,30 +2920,57 @@ struct RebakeFinish {
     /// `true` = splice the changed ops, then rewrite paint; `false` =
     /// rewrite paint only.
     splice: bool,
+    /// `MapView::basemap_masked` when the job left: the ranks the GPU split
+    /// made beside the finish is for (`CachedMesh::prepare_split`).
+    masked: bool,
     mesh: CachedMesh,
+    /// Test only: `finish_rebake` panics, as a pool bug would.
+    #[cfg(test)]
+    panic_for_test: bool,
+}
+
+/// [`finish_rebake`] on the blocking pool, its panic caught: `None` when it
+/// panicked, with the mesh it was editing dropped (half-edited, it is no
+/// use to anyone). The caller then clears the tile's in-flight mark and
+/// counts the failure (`MapView::abandon_finished_rebake`). Native only:
+/// the web shell is `panic = "abort"` and has no pool.
+fn run_finish_rebake(mut job: RebakeFinish) -> Option<(RebakeFinish, Option<usize>)> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish_rebake(&mut job))) {
+        Ok(bytes) => Some((job, bytes)),
+        Err(_) => None,
+    }
 }
 
 /// The pool half of a [`RebakeFinish`]: the same `splice_changed_ops` +
 /// `rewrite_paint_attributes` calls `install_rebaked_tile` makes inline,
 /// on the moved-out mesh. `None` = the splice refused.
 fn finish_rebake(job: &mut RebakeFinish) -> Option<usize> {
+    #[cfg(test)]
+    if job.panic_for_test {
+        panic!("injected rebake-finish panic (test)");
+    }
     let cached = &mut job.mesh;
-    if job.splice
-        && !crate::render::splice_changed_ops(
-            &mut cached.mesh,
+    if job.splice {
+        // The kept mesh's splice also takes the new plan's paint.
+        if !cached.mesh.splice_changed_ops(
             &mut cached.ranges,
             &job.old_plan,
             &job.plan,
             crate::render::mesh::COORD_SCALE,
             MVT_EXTENT,
             crate::render::subdivide::Subdivision::for_tile(job.tile),
-        )
-    {
-        return None;
+        ) {
+            return None;
+        }
+    } else {
+        cached.mesh.rewrite_paint(&cached.ranges, &job.plan);
     }
-    crate::render::rewrite_paint_attributes(&mut cached.mesh, &cached.ranges, &job.plan);
     refresh_extrusion(&mut cached.extrusion, &job.old_plan, &job.plan);
     cached.mask = Arc::clone(&job.mask);
+    // The GPU split of the result, here beside the splice or rewrite rather
+    // than on the frame thread: `paint` then only uploads it (a splice
+    // installs it, a paint rewrite writes it over the tile's buffers).
+    cached.prepare_split(job.masked);
     Some(weigh_mesh(cached))
 }
 
@@ -2690,7 +2986,7 @@ fn tessellate_cached_mesh(
         subdivision,
     );
     let extrusion = Arc::new(crate::render::extrusion::tessellate_extrusions(plan));
-    CachedMesh { mesh, ranges, mask: Arc::clone(mask), extrusion }
+    CachedMesh { mesh: crate::render::kept::KeptMesh::pack(mesh, &ranges, plan), ranges, mask: Arc::clone(mask), extrusion, split: None }
 }
 
 /// Brings a tile's extrusion mesh in step with `new` after its flat mesh
@@ -3071,7 +3367,7 @@ impl DrawnOverlayMesh {
 fn release_uploaded_overlay_meshes(
     drawn: &mut [DrawnOverlay],
     uploaded: &[crate::overlay::SourceId],
-    runtime: Option<&tokio::runtime::Handle>,
+    runtime: Option<&crate::exec::RuntimeHandle>,
 ) {
     for record in drawn.iter_mut().filter(|d| uploaded.contains(&d.snapshot.source)) {
         let Some(mesh) = record.mesh.as_mut().and_then(DrawnOverlayMesh::release_cpu_mesh) else {
@@ -3256,6 +3552,22 @@ fn record_submitted_frame(
 /// two agree there; the handle does not depend on how the host embeds it.
 fn delayed_wake_target(handle: Option<&gpui::WeakEntity<MapView>>, painting: impl FnOnce() -> gpui::EntityId) -> gpui::EntityId {
     handle.map_or_else(painting, |h| h.entity_id())
+}
+
+/// How many seconds on a running label warm's frame wakes the map: just
+/// past what is left of its grace (`symbol_pass::LabelWarm::grace_left`),
+/// always a timer and never the next frame. `None`: no warm, no wake.
+fn label_warm_wake_s(grace_left: Option<Duration>) -> Option<f64> {
+    grace_left.map(|left| (left + LABEL_WARM_WAKE_SLACK).as_secs_f64())
+}
+
+/// The halo raster allowance of a live frame
+/// (`symbol_pass::HALO_RASTERS_PER_FRAME`), or none when the frame is
+/// grabbed (`MapView::frame_grabs`): a grab is a picture of the map, and a
+/// rationed frame right after a zoom crossing would show some labels with
+/// a neighbouring halo width or none.
+fn halo_raster_allowance(grabbed: bool) -> Option<usize> {
+    (!grabbed).then_some(crate::symbol_pass::HALO_RASTERS_PER_FRAME)
 }
 
 /// Whether a paint may skip the GPU pass: opted in, nothing notified the
@@ -4014,6 +4326,10 @@ pub struct MapView {
     /// [`Self::set_style_document`]); `None` after a bare
     /// [`Self::set_style`]. Read by [`Self::scene_snapshot`] only.
     style_document: Option<serde_json::Value>,
+    /// The style JSON a browser bake worker compiles (`bake_pool`): set
+    /// with the document, `None` after a bare [`Self::set_style`], when
+    /// tiles bake in place.
+    bake_style: Option<crate::bake_pool::StyleSource>,
     /// The basemap as a story names it ([`Self::set_basemap_name`]), for
     /// [`Self::scene_snapshot`]. Stored redacted, beside the address of the
     /// vector source it was named for and the [`Self::source_epoch`] it was
@@ -4249,6 +4565,22 @@ pub struct MapView {
     /// through `symbol_plan_for` rather than directly. Consumed by the
     /// symbol overlay draw loop at the end of `paint()`.
     symbol_cache: tile_source::TileCache<(u8, Arc<style::SymbolPlan>)>,
+    /// The label warm of a zoom gesture (`symbol_pass::LabelWarm`): which
+    /// bucket ahead, and how far its tiles' labels are shaped.
+    label_warm: crate::symbol_pass::LabelWarm,
+    /// Symbol plans baked ahead for the warm's bucket, for tiles the cover
+    /// keeps across the crossing (above the source's ceiling, or a
+    /// zoom-out to a resident parent). `symbol_plan_at` takes one instead
+    /// of baking it on the crossing frame; see [`WarmPlan`].
+    warm_symbol_plans: HashMap<TileId, WarmPlan>,
+    /// The interval between this map's frames, for the label warm's budget
+    /// (`symbol_pass::label_warm_budget_in`): a 120 Hz display has half the
+    /// room of a 60 Hz one.
+    label_warm_interval: crate::symbol_pass::FrameInterval,
+    /// The delayed wake queued for the end of the label warm's grace
+    /// (`symbol_pass::LabelWarm::grace_left`): the map draws on demand, so a
+    /// zoom that stops draws no frame that would end the warm.
+    label_warm_wake_at: Option<crate::exec::Instant>,
     pending: HashSet<TileId>,
     /// When each tile's fetch or decode last failed, for the
     /// `FAILED_BACKOFF` gate in `ensure_visible_tiles_requested`.
@@ -4292,7 +4624,7 @@ pub struct MapView {
     /// broken. Same purpose as `match_count`/`tessellate_count` below --
     /// nothing in the paint path reads it.
     failure_log_count: usize,
-    runtime: Option<tokio::runtime::Handle>,
+    runtime: Option<crate::exec::RuntimeHandle>,
     /// The most recently `set_sprites`-provided sprite atlas, if any --
     /// consulted by `ensure_gpu` to pack+upload icons immediately if
     /// `set_sprites` was called before the first paint (before any
@@ -4542,6 +4874,15 @@ pub struct MapView {
     /// LATEST, and the earlier one is discarded on arrival by its own zoom
     /// stamp. See [`RebakedTile::bake_zoom`].
     rebakes_in_flight: HashMap<TileId, u8>,
+    /// Pool rebakes of a (tile, zoom) that failed (panicked, or the finish
+    /// panicked) since the tile's data or the style last changed. At
+    /// [`REBAKE_FAILURE_LIMIT`] the pair is parked: `defer_rebake` queues
+    /// it no more and the tile keeps drawing what it has (its stale bracket,
+    /// or a stand-in). Without this a rebake that panics every time was
+    /// re-queued every frame: a whole tessellation, a panic and a repaint
+    /// per frame, for good. Cleared by `set_style` (and so `set_basemap`)
+    /// and, per tile, when the tile's decoded data is replaced.
+    rebake_failures: HashMap<(TileId, u8), u8>,
     /// Stale-bucket rebakes `plan_for` decided on this frame but has not
     /// spawned yet, drained by `spawn_queued_rebakes` once `paint` has a
     /// `gpui::App` in hand again.
@@ -4574,6 +4915,9 @@ pub struct MapView {
     /// it. Measured before this: 4-16 ms per landed rebake on the frame
     /// thread at the z12 crossings of the block-groups sweep.
     finish_queue: Vec<RebakeFinish>,
+    /// Test only: every queued finish panics on the pool.
+    #[cfg(test)]
+    finish_panic_for_test: bool,
     /// How many stale-bucket rebakes were actually STARTED on the blocking
     /// pool -- one per `rebake_queue` entry spawned, which is at most one
     /// per (tile, display zoom) pair rather than one per `plan_for` call
@@ -4790,6 +5134,11 @@ pub struct MapView {
     /// `basemap_masked` since the last flip, rebuilt in place by the
     /// upload loop under its budget.
     mask_reinstall: HashSet<TileId>,
+    /// Resident basemap tiles whose triangulation changed shape (a splice
+    /// landed from the pool): the GPU tile keeps drawing its old buffers
+    /// until the upload loop builds the new ones under its budget and
+    /// swaps them in, as for `mask_reinstall`.
+    gpu_replace: HashSet<TileId>,
     /// The overlay feature the cursor is currently over, if any -- the
     /// PREVIOUS state that `hover_transition` compares each mouse move
     /// against. Held so hover can be edge-triggered: `HoverEnter` and
@@ -4860,6 +5209,23 @@ pub struct MapView {
     /// glide finishes on; a new drag cancels it outright.
     pan_inertia: Option<PanInertia>,
     self_handle: Option<gpui::WeakEntity<Self>>,
+    /// The camera and globe switch of the last [`CameraEvent::Moved`]
+    /// ([`Self::emit_camera_moved`]); `None` before the first painted frame.
+    /// The switch is in the key because it moves where places are drawn
+    /// below z12 without changing the camera.
+    last_emitted_camera: Option<(crate::render::Camera, bool)>,
+    /// The browser's GPU request is in flight or done
+    /// ([`Self::start_gpu_headless_web`]).
+    #[cfg(target_arch = "wasm32")]
+    gpu_init_started_web: bool,
+    /// The browser layer ([`Self::start_web_layer`]) was tried and cannot
+    /// be had here: the map keeps the image path for good.
+    #[cfg(target_arch = "wasm32")]
+    web_layer_unavailable: bool,
+    /// `set_present_in_scene(false)` in a browser: present through
+    /// `crate::web_layer` rather than as an image in gpui's scene.
+    #[cfg(target_arch = "wasm32")]
+    web_layer_requested: bool,
     /// Last time `visible_tiles()` printed its over-cap warning. A `Cell`
     /// rather than a plain field because `visible_tiles(&self)` takes `&self`
     /// (it's called from immutable contexts), so this needs to be mutable
@@ -5000,7 +5366,7 @@ pub struct MapView {
     /// this shell only feeds it clocks and input and draws what it returns.
     nav: crate::nav::host::NavHost,
     /// The zero of `nav`'s monotonic clock.
-    nav_clock_origin: std::time::Instant,
+    nav_clock_origin: crate::exec::Instant,
     /// Whether right-click-to-route and the `G`/`Shift+G`/`P` keys are
     /// live on this map. `false` by default: every embedder that predates
     /// Task 11 gets exactly the input it had before --
@@ -5048,7 +5414,7 @@ impl MapView {
         viewport_height_px: f64,
         style: style::Style,
         source: Arc<dyn TileSource>,
-        runtime: tokio::runtime::Handle,
+        runtime: crate::exec::RuntimeHandle,
     ) -> Self {
         // So the invariant holds for the WHOLE life of the view, not just
         // from the first gesture: a consumer restoring a position it saved
@@ -5086,6 +5452,7 @@ impl MapView {
             // rebuilt mid-session would be a second construction path to
             // keep in step; empty, they hold nothing.
             style_document: None,
+            bake_style: None,
             basemap_name: None,
             story_frame: None,
             story_captions: Vec::new(),
@@ -5144,13 +5511,17 @@ impl MapView {
                 weigh_symbol_plan,
             )
             .with_evicted_sink(drop_off_thread),
+            label_warm: crate::symbol_pass::LabelWarm::default(),
+            warm_symbol_plans: HashMap::new(),
+            label_warm_interval: crate::symbol_pass::FrameInterval::default(),
+            label_warm_wake_at: None,
             pending: HashSet::new(),
             failed: tile_source::TileCache::new(FAILED_CAPACITY),
             absent: tile_source::TileCache::new(ABSENT_CAPACITY),
             failure_log_count: 0,
             runtime: Some(runtime),
             nav: crate::nav::host::NavHost::new(),
-            nav_clock_origin: std::time::Instant::now(),
+            nav_clock_origin: crate::exec::Instant::now(),
             nav_enabled: false,
             speech: crate::speech::SpeechOutput::default(),
             nav_painted_at: None,
@@ -5201,10 +5572,13 @@ impl MapView {
             rebake_outcomes: PlanOutcomeCounts::default(),
             resolve_count: 0,
             rebakes_in_flight: HashMap::new(),
+            rebake_failures: HashMap::new(),
             rebake_queue: Vec::new(),
             seed_queue: Vec::new(),
             seeds_in_flight: HashSet::new(),
             finish_queue: Vec::new(),
+            #[cfg(test)]
+            finish_panic_for_test: false,
             rebakes_dispatched: 0,
             rebakes_installed: 0,
             rebakes_discarded: 0,
@@ -5251,6 +5625,7 @@ impl MapView {
             basemap_label_paint: None,
             label_cover: crate::overlay::hit::LabelCover::default(),
             mask_reinstall: HashSet::new(),
+            gpu_replace: HashSet::new(),
             hovered_feature: None,
             hover_probe: None,
             skip_unchanged_frames: false,
@@ -5273,6 +5648,13 @@ impl MapView {
             drag_samples: VecDeque::new(),
             pan_inertia: None,
             self_handle: None,
+            last_emitted_camera: None,
+            #[cfg(target_arch = "wasm32")]
+            gpu_init_started_web: false,
+            #[cfg(target_arch = "wasm32")]
+            web_layer_unavailable: false,
+            #[cfg(target_arch = "wasm32")]
+            web_layer_requested: false,
             last_over_cap_warning: std::cell::Cell::new(None),
             last_cover_reach: std::cell::Cell::new(None),
             eye_camera: None,
@@ -5582,6 +5964,7 @@ impl MapView {
         let style = crate::style_spec::parse_and_compile(bytes)?;
         self.set_style(style);
         self.style_document = Some(document);
+        self.set_bake_style_json(bytes);
         Ok(())
     }
 
@@ -5589,7 +5972,27 @@ impl MapView {
     /// compiling it again: for a host that built the view with a style it
     /// compiled itself. The next bare [`Self::set_style`] forgets it.
     pub fn set_style_document(&mut self, document: serde_json::Value) {
+        // On the page only: the worker compiles this same JSON
+        // (`bake_pool`). Natively there is no worker to send it to.
+        self.bake_style = if cfg!(target_arch = "wasm32") {
+            serde_json::to_vec(&document).ok().map(|json| crate::bake_pool::StyleSource::new(&json))
+        } else {
+            None
+        };
         self.style_document = Some(document);
+    }
+
+    /// The JSON the current style was compiled from, for the browser bake
+    /// workers (`bake_pool`), for a host that compiles its style itself and
+    /// sets it with [`Self::set_style`]. Copies the bytes; no parse here.
+    /// The next bare [`Self::set_style`] forgets it. A style edited after
+    /// its compile is caught (the worker's plan is not the page's) and its
+    /// tiles bake on the page. Does nothing natively, where there are no
+    /// workers.
+    pub fn set_bake_style_json(&mut self, json: &[u8]) {
+        if cfg!(target_arch = "wasm32") {
+            self.bake_style = Some(crate::bake_pool::StyleSource::new(json));
+        }
     }
 
     /// The style JSON the current style was compiled from, if known.
@@ -6117,6 +6520,7 @@ impl MapView {
     /// so the story's camera keeps the subject clear of the card this view
     /// will draw (spec §5.3, §13).
     #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn story_view_corner(&self) -> crate::story::ViewCorner {
         crate::story::ViewCorner {
             credit: self.frame_attribution(),
@@ -6347,6 +6751,10 @@ impl MapView {
     /// No GPU could be made, or the frame drew nothing (the format cannot
     /// be read back).
     pub fn render_offscreen(&mut self, frame: OffscreenFrame, cx: &mut gpui::Context<Self>) -> anyhow::Result<OffscreenRender> {
+        // A frame for the probe's frame log, as a window paint is
+        // (`examples/zoom_sweep.rs` reads it).
+        #[cfg(feature = "probe")]
+        let _frame_timer = crate::render::FrameTimer::default();
         // What `Render::render` does ahead of a paint, which a window that
         // does not draw never runs: the handle the fetches wake, and the
         // overlay bakes the write functions left owed.
@@ -6379,6 +6787,7 @@ impl MapView {
         self.drawn_frame = None;
         cx.notify();
         let animating = matches!(host, FrameHost::Offscreen { wants_frame: true, .. });
+        self.emit_camera_moved(cx);
         let grab = grab.ok_or_else(|| anyhow::anyhow!("the offscreen frame drew nothing"))?;
         Ok(OffscreenRender { grab, settled, animating })
     }
@@ -6450,13 +6859,13 @@ impl MapView {
     /// Keeps the map's layer where gpui laid the element out, without
     /// drawing: a skipped paint still owes the layer its position.
     fn sync_layer_frame(&self, bounds: Bounds<Pixels>, window: &Window) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
         if let Some(gpu) = self.gpu.borrow().as_ref() {
             if let Some(layer) = gpu.layer.as_ref() {
                 layer.sync_frame(bounds, window);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         let _ = (bounds, window);
     }
 
@@ -6511,15 +6920,41 @@ impl MapView {
     /// two of latency -- what Linux and Windows always pay; there it is the
     /// only path, so this is accepted and ignored.
     ///
+    /// **In a browser the default is the other way round.** The map is an
+    /// image in gpui's scene unless the host passes `false`, which presents
+    /// it in a WebGPU canvas of its own under gpui's (`web_layer`):
+    /// no read-back. gpui's canvas is then made transparent, and the host
+    /// must leave the map's area unpainted -- a pane's background drawn
+    /// there covers the map. It needs a gpui-pre-web that honours
+    /// `Window::set_background_appearance` and a WebGPU device for the map;
+    /// without either the map keeps the image path, and says so once on
+    /// the console.
+    ///
     /// Call once before the first paint; it has no effect afterwards.
     pub fn set_present_in_scene(&mut self, enabled: bool) {
         self.present_in_scene = enabled;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web_layer_requested = !enabled;
+        }
     }
 
-    /// Whether the map is drawn into gpui's scene (always, off macOS).
+    /// Whether the map is drawn into gpui's scene: always off macOS, except
+    /// in a browser once its layer exists. Until then (the GPU and the layer
+    /// are made on the first paints) the scene still shows the backdrop.
     #[must_use]
     pub fn present_in_scene(&self) -> bool {
-        cfg!(not(target_os = "macos")) || self.present_in_scene
+        #[cfg(target_arch = "wasm32")]
+        return !self.gpu.borrow().as_ref().is_some_and(|gpu| gpu.layer.is_some());
+        #[cfg(not(target_arch = "wasm32"))]
+        return cfg!(not(target_os = "macos")) || self.present_in_scene;
+    }
+
+    /// The host asked for the browser layer, and it has not been found
+    /// unavailable ([`Self::start_web_layer`]).
+    #[cfg(target_arch = "wasm32")]
+    fn web_layer_wanted(&self) -> bool {
+        self.web_layer_requested && !self.web_layer_unavailable
     }
 
     /// Sets the base window title `paint()` appends a live `zoom=` readout
@@ -7157,8 +7592,8 @@ impl MapView {
     /// see [`Self::nav_insets`].
     fn nav_frame(&self) -> crate::nav::host::NavFrame {
         let camera = self.camera_control.camera();
-        let unix_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let unix_ms = crate::exec::SystemTime::now()
+            .duration_since(crate::exec::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
         crate::nav::host::NavFrame {
             now_ms: self.nav_clock_origin.elapsed().as_secs_f64() * 1000.0,
@@ -7228,7 +7663,7 @@ impl MapView {
     /// opaque.
     pub fn set_backdrop_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
         self.backdrop_color = Some((red, green, blue, alpha));
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
         if let Some(gpu) = self.gpu.borrow().as_ref() {
             if let Some(layer) = gpu.layer.as_ref() {
                 layer.set_backdrop_color(red, green, blue, alpha);
@@ -7256,7 +7691,7 @@ impl MapView {
     /// Remembered when there is no layer yet, and applied by `ensure_gpu`.
     pub fn set_corner_radius(&mut self, radius: f64) {
         self.corner_radius = radius;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
         if let Some(gpu) = self.gpu.borrow().as_ref() {
             if let Some(layer) = gpu.layer.as_ref() {
                 layer.set_corner_radius(radius);
@@ -7271,7 +7706,9 @@ impl MapView {
     /// `CAMetalLayer` that lives in the window's layer tree rather than in
     /// gpui's element tree, so a `MapView` the application stops rendering
     /// keeps compositing its last frame over whatever is drawn in its place --
-    /// a map pane that will not close. This is the equivalent of a native view's
+    /// a map pane that will not close (in a browser with
+    /// `set_present_in_scene(false)`, the same holds for its canvas under
+    /// gpui's). This is the equivalent of a native view's
     /// `set_visible`, and the reason it is not `Drop`: tearing the view down
     /// gets the same picture at the cost of the wgpu device, the surface and
     /// every tile fetched so far, all of which a re-shown map needs back.
@@ -7280,7 +7717,7 @@ impl MapView {
     /// paint must not appear on it -- and applied by `ensure_gpu`.
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
         if let Some(gpu) = self.gpu.borrow().as_ref() {
             if let Some(layer) = gpu.layer.as_ref() {
                 layer.set_hidden(hidden);
@@ -7489,6 +7926,141 @@ impl MapView {
         Ok(())
     }
 
+    /// A browser paint through `web_layer`: the frame goes straight
+    /// to the map's own canvas under gpui's, with no read-back. The GPU is
+    /// requested first, as for the image path; the layer is made on the
+    /// first paint that has one. Should the layer prove unavailable, this
+    /// same paint takes the image path (a `refresh` from inside a paint is
+    /// dropped, so waiting for the next one would leave the map blank).
+    ///
+    /// Unchanged frames are skipped, as on the image path: a hover or a
+    /// tooltip repaints the window, and the map's canvas keeps its last
+    /// frame without being drawn again.
+    #[cfg(target_arch = "wasm32")]
+    fn paint_web_layer(&mut self, bounds: Bounds<Pixels>, placement: FramePlacement, window: &mut Window, cx: &mut gpui::App) {
+        if self.hidden {
+            return;
+        }
+        if self.gpu.borrow().is_none() {
+            self.start_gpu_headless_web(window, cx);
+            return;
+        }
+        if !self.start_web_layer(window) {
+            self.render_offscreen_live(bounds, placement, window, cx);
+            return;
+        }
+        self.configure_surface_if_needed(bounds, window);
+        if !self.gpu_pass_owed_when(true, placement) {
+            return;
+        }
+        let _ = self.paint_gpu_frame(&mut FrameHost::Window(window), FrameTarget::Surface(placement), cx);
+    }
+
+    /// Makes the browser layer once: `true` while the map presents through
+    /// it. It needs a WebGPU device (a WebGL2 context belongs to one canvas)
+    /// and a gpui canvas that really turned transparent when asked
+    /// (`web_layer::canvas_is_premultiplied`: gpui-pre-web 0.3.12 ignores
+    /// the request). Otherwise the window is put back to opaque, the reason
+    /// is logged once, and the map keeps the image path for good.
+    #[cfg(target_arch = "wasm32")]
+    fn start_web_layer(&mut self, window: &mut Window) -> bool {
+        let refused = {
+            let mut gpu = self.gpu.borrow_mut();
+            let Some(gpu) = gpu.as_mut() else { return false };
+            if gpu.layer.is_some() {
+                return true;
+            }
+            if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
+                Some("the map's GPU is WebGL2, whose context belongs to one canvas".to_string())
+            } else {
+                // Put back on a refusal only what this call changed: another
+                // map's layer, or the host itself, may want it transparent.
+                let was_transparent = crate::web_layer::canvas_is_premultiplied(window);
+                window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                let layer = if crate::web_layer::canvas_is_premultiplied(window) {
+                    crate::web_layer::MapLayer::new(window, &gpu.instance).map_err(|err| format!("{err:#}"))
+                } else {
+                    Err("gpui's canvas stayed opaque (this gpui-pre-web ignores set_background_appearance)".to_string())
+                };
+                match layer {
+                    Ok(layer) => {
+                        if let Some((r, g, b, a)) = self.backdrop_color {
+                            layer.set_backdrop_color(r, g, b, a);
+                        }
+                        if self.corner_radius > 0.0 {
+                            layer.set_corner_radius(self.corner_radius);
+                        }
+                        gpu.layer = Some(layer);
+                        gpu.last_configured_size = None;
+                        gpu.depth_view = None;
+                        None
+                    }
+                    Err(why) => {
+                        if !was_transparent {
+                            window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+                        }
+                        Some(why)
+                    }
+                }
+            }
+        };
+        match refused {
+            None => true,
+            Some(why) => {
+                crate::exec::warn(&format!("gpui-maps: the map is drawn as an image in gpui's scene: {why}"));
+                self.web_layer_unavailable = true;
+                false
+            }
+        }
+    }
+
+    /// [`Self::ensure_gpu_headless`] in a browser: the adapter and device
+    /// requests are awaited on the page's event loop (gpui's foreground
+    /// executor), then the GPU state is installed and the window repainted.
+    /// Started at most once per view; a failure is logged and the map stays
+    /// blank. `Rgba8Unorm`, not BGRA: WebGL2 renders only to RGBA8 (the
+    /// readback swaps by the texture's format).
+    #[cfg(target_arch = "wasm32")]
+    fn start_gpu_headless_web(&mut self, window: &mut Window, cx: &mut gpui::App) {
+        if self.gpu_init_started_web {
+            return;
+        }
+        // The handle first: a paint before the view knows its own handle
+        // must not use up the one start.
+        let Some(entity) = self.self_handle.clone() else { return };
+        self.gpu_init_started_web = true;
+        let window_handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = match instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(adapter) => adapter,
+                Err(err) => {
+                    web_sys::console::warn_1(&format!("gpui-maps: no GPU for the map, it will not render: {err}").into());
+                    return;
+                }
+            };
+            let ctx = match GpuContext::new(&adapter).await {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    web_sys::console::warn_1(&format!("gpui-maps: the map's GPU device failed: {err:#}").into());
+                    return;
+                }
+            };
+            let _ = entity.update(cx, |view, _| {
+                view.install_gpu_state(instance, adapter, ctx, wgpu::TextureFormat::Rgba8Unorm);
+            });
+            let _ = window_handle.update(cx, |_, window, _| window.refresh());
+        })
+        .detach();
+    }
+
     /// Builds every pipeline for `color_format` and installs the GPU state
     /// (`ensure_gpu`, `ensure_gpu_headless`).
     fn install_gpu_state(
@@ -7635,6 +8207,10 @@ impl MapView {
             dot_mask_rekey: crate::overlay::host::MaskRekey::default(),
             #[cfg(target_os = "macos")]
             layer,
+            // In a browser the GPU comes first (`start_gpu_headless_web`)
+            // and a layer, when asked for, after (`start_web_layer`).
+            #[cfg(target_arch = "wasm32")]
+            layer: None,
             last_configured_size: None,
             depth_view: None,
             camera_buffer,
@@ -8208,6 +8784,7 @@ impl MapView {
         // A bare compiled style has no document; `set_style_json` sets it
         // again straight after this returns.
         self.style_document = None;
+        self.bake_style = None;
         // Bumped BEFORE anything is cleared, so an outcome landing
         // between the two sees the new epoch and is refused rather than
         // repopulating a cache this call is about to empty.
@@ -8216,6 +8793,7 @@ impl MapView {
         // Everything derived from the old document. `decoded_cache` is
         // the one per-tile cache deliberately absent from this list.
         self.cache.clear();
+        self.warm_symbol_plans.clear();
         self.match_cache.clear();
         self.symbol_cache.clear();
         self.mesh_cache.clear();
@@ -8227,10 +8805,13 @@ impl MapView {
         self.matrix_written_for.clear();
         self.light_written_for = None;
         self.paint_dirty.clear();
+        self.gpu_replace.clear();
         // In-flight rebakes are refused by the epoch; the queue is work
         // that has not been dispatched yet and describes the old plans.
         self.rebake_queue.clear();
         self.rebakes_in_flight.clear();
+        // A new style may well rebake what panicked under the old one.
+        self.rebake_failures.clear();
         self.seed_queue.clear();
         self.seeds_in_flight.clear();
         self.finish_queue.clear();
@@ -8893,6 +9474,38 @@ impl MapView {
         )
     }
 
+    /// **Where `lon`/`lat` is drawn**, in logical pixels from the map's
+    /// top-left: on the globe while it is on, on the flat plane otherwise --
+    /// the forward twin of what [`Self::pick`] and [`Self::feature_at`]
+    /// unproject, so a popup placed here sits on the feature the user
+    /// clicked. `None` for a point the planet hides, a point behind the
+    /// camera, or a point outside the viewport.
+    ///
+    /// For a host anchoring its own UI to a place (a popup, a callout).
+    /// Re-read it on each [`CameraEvent::Moved`]: the answer is for the
+    /// current camera only.
+    #[must_use]
+    pub fn screen_point(&self, lon: f64, lat: f64) -> Option<(f32, f32)> {
+        let camera = self.camera_control.camera();
+        let world = crate::overlay::geom::lon_lat_to_world(lon, lat);
+        let (x, y) = crate::render::globe::project_world_outside_frame(camera, self.globe_enabled, world)?;
+        let inside = (0.0..=camera.viewport_width_px).contains(&x) && (0.0..=camera.viewport_height_px).contains(&y);
+        inside.then_some((x, y))
+    }
+
+    /// Emits [`CameraEvent::Moved`] when the camera (or the globe switch)
+    /// differs from the last one emitted. Called after each window paint
+    /// and each [`Self::render_offscreen`], so a host hears every camera the
+    /// map moved to (drag, wheel, inertia, an animation, a resize, the globe
+    /// switched).
+    fn emit_camera_moved(&mut self, cx: &mut gpui::Context<Self>) {
+        let key = (*self.camera_control.camera(), self.globe_enabled);
+        if self.last_emitted_camera != Some(key) {
+            self.last_emitted_camera = Some(key);
+            cx.emit(CameraEvent::Moved(key.0));
+        }
+    }
+
     /// The feature under a position in the map's own (viewport-local)
     /// pixel space, if any.
     ///
@@ -8959,19 +9572,39 @@ impl MapView {
             .into_iter()
             .rev()
             .filter(|drawn| self.overlay_line_fx.get(&*drawn.snapshot.source).is_none_or(|fx| fx.opacity > 0.0))
-            .find_map(|drawn| match self.point_filter_keeps(&drawn.snapshot.source) {
-                // The window is a pushed ROW's; a view's feature `i` is the
-                // row `point_rows[i]` (a cluster has none, and is kept).
-                Some(keep) => {
-                    let rows = &drawn.snapshot.point_rows;
-                    let keep_feature = |i: usize| match rows.get(i) {
-                        Some(Some(row)) => keep(*row),
-                        Some(None) => true,
-                        None => rows.is_empty() && keep(i),
-                    };
-                    drawn.snapshot.feature_at_where((ground.x, ground.y), tolerance, world_units_per_px, &keep_feature)
+            .find_map(|drawn| {
+                // A symbol-only point (an icon or label, no visible dot)
+                // outside its own `min_zoom`/`max_zoom` is not drawn, so it
+                // is not there to hit: a dot that hands over to a pin at
+                // the same place must not answer a click on the pin.
+                let zoom = self.camera_control.camera().zoom;
+                let features = &drawn.snapshot.features;
+                let drawn_at_zoom = |i: usize| {
+                    features.get(i).is_none_or(|f| {
+                        let p = &f.paint;
+                        let symbol_only = (p.icon_image.is_some() || p.text_field.is_some())
+                            && (p.circle_radius <= 0.0 || p.circle_color.a <= 0.0);
+                        !symbol_only || crate::symbol_pass::symbol_visible_in_zoom_range(p.min_zoom, p.max_zoom, zoom)
+                    })
+                };
+                match self.point_filter_keeps(&drawn.snapshot.source) {
+                    // The window is a pushed ROW's; a view's feature `i` is
+                    // the row `point_rows[i]` (a cluster has none, and is
+                    // kept).
+                    Some(keep) => {
+                        let rows = &drawn.snapshot.point_rows;
+                        let keep_feature = |i: usize| {
+                            drawn_at_zoom(i)
+                                && match rows.get(i) {
+                                    Some(Some(row)) => keep(*row),
+                                    Some(None) => true,
+                                    None => rows.is_empty() && keep(i),
+                                }
+                        };
+                        drawn.snapshot.feature_at_where((ground.x, ground.y), tolerance, world_units_per_px, &keep_feature)
+                    }
+                    None => drawn.snapshot.feature_at_where((ground.x, ground.y), tolerance, world_units_per_px, &drawn_at_zoom),
                 }
-                None => drawn.snapshot.feature_at((ground.x, ground.y), tolerance, world_units_per_px),
             })
     }
 
@@ -10239,14 +10872,16 @@ impl MapView {
                             origin: Some((origin.world_x, origin.world_y)),
                         },
                     );
-                    tessellate_overlay(
-                        &plan,
-                        &|| {
-                            generation
-                                < cancel_generation.load(std::sync::atomic::Ordering::Relaxed)
-                        },
-                        scratch,
-                    )
+                    crate::render::timed_offthread("off_overlay_tessellate", || {
+                        tessellate_overlay(
+                            &plan,
+                            &|| {
+                                generation
+                                    < cancel_generation.load(std::sync::atomic::Ordering::Relaxed)
+                            },
+                            scratch,
+                        )
+                    })
                 })
                 .await;
             // `Err` from `spawn_blocking` -- as opposed to `Err` from the
@@ -10945,7 +11580,7 @@ impl MapView {
             let ticket = bake.ticket();
             cx.spawn(async move |cx| {
                 let result = runtime
-                    .spawn_blocking(move || bake.run())
+                    .spawn_blocking(move || crate::render::timed_offthread("off_overlay_tile_bake", || bake.run()))
                     .await
                     .unwrap_or_else(|_| crate::overlay::host::TileBaked::abandoned(ticket));
                 let _ = entity.update(cx, |view, cx| {
@@ -11028,8 +11663,9 @@ impl MapView {
                                 &superseded,
                             )?),
                         };
-                        let anchors =
-                            crate::overlay::line_symbols::bake_anchors(&lines, &job_layout, bake_zoom, &superseded)?;
+                        let anchors = crate::render::timed_offthread("off_line_symbol_bake", || {
+                            crate::overlay::line_symbols::bake_anchors(&lines, &job_layout, bake_zoom, &superseded)
+                        })?;
                         Some((lines, Arc::new(anchors)))
                     })
                     .await
@@ -11377,8 +12013,8 @@ impl MapView {
             .map(|drawn| drawn.snapshot.generation)
     }
 
-    // macOS only in effect: off macOS the map has no window surface.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    // macOS and, with its layer, the browser: elsewhere there is no window surface.
+    #[cfg_attr(not(any(target_os = "macos", target_arch = "wasm32")), allow(dead_code))]
     fn configure_surface_if_needed(&self, bounds: Bounds<Pixels>, window: &Window) {
         let scale = window.scale_factor() as f64;
         let width = ((f64::from(bounds.size.width) * scale).round() as u32).max(1);
@@ -11387,7 +12023,7 @@ impl MapView {
         let mut gpu = self.gpu.borrow_mut();
         let Some(gpu) = gpu.as_mut() else { return };
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
         if let Some(layer) = gpu.layer.as_ref() {
                 layer.sync_frame(bounds, window);
             }
@@ -11396,9 +12032,9 @@ impl MapView {
             return;
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
         {
-            let Some(surface) = gpu.layer.as_ref().map(crate::render::MapLayer::surface) else { return };
+            let Some(surface) = gpu.layer.as_ref().map(WindowLayer::surface) else { return };
             let capabilities = surface.get_capabilities(&gpu.adapter);
             // The format the PIPELINES were built with, not a fresh guess. This
             // re-derived it from `capabilities.formats.first()` with a
@@ -11725,6 +12361,7 @@ impl MapView {
             // `style_epoch`.
             Ok(Some(baked)) => {
                 self.decoded_cache.put_with_bytes(tile, baked.decoded, baked.weights.decoded);
+                self.forget_rebake_failures(tile);
                 self.failed.remove(&tile);
             }
             Ok(None) => {
@@ -11751,6 +12388,7 @@ impl MapView {
         // of structural walks on the UI thread per screen of installs. See
         // `BakedTile::weights`.
         self.decoded_cache.put_with_bytes(tile, decoded, weights.decoded);
+        self.forget_rebake_failures(tile);
         self.match_cache.put_with_bytes(tile, tile_match, weights.tile_match);
         match request {
             TileRequest::Visible => self.mesh_cache.put_with_bytes(tile, mesh, weights.mesh),
@@ -11911,7 +12549,8 @@ impl MapView {
                     self.tessellate_count += 1;
                     self.note_plan_outcome(PlanOutcome::Seeded);
                     let extrusion = Arc::new(crate::render::extrusion::tessellate_extrusions(&plan));
-                    self.mesh_cache.put(tile, CachedMesh { mesh, ranges, mask: ranks, extrusion });
+                    let mesh = crate::render::kept::KeptMesh::pack(mesh, &ranges, &plan);
+                    self.mesh_cache.put(tile, CachedMesh { mesh, ranges, mask: ranks, extrusion, split: None });
                 } else {
                     self.note_plan_outcome(PlanOutcome::Fresh);
                 }
@@ -12097,7 +12736,7 @@ impl MapView {
     /// two mistakes -- the other is a tile stuck a bucket behind for as
     /// long as the pool takes.
     fn defer_rebake(&mut self, tile: TileId, display_zoom: u8) {
-        if self.rebakes_in_flight.get(&tile) == Some(&display_zoom) {
+        if self.rebakes_in_flight.get(&tile) == Some(&display_zoom) || self.rebake_parked(tile, display_zoom) {
             return;
         }
         self.rebakes_in_flight.insert(tile, display_zoom);
@@ -12177,11 +12816,23 @@ impl MapView {
             let entity = entity.clone();
             let handle = handle.clone();
             self.rebakes_dispatched += 1;
+            // In a browser with bake workers: the style and this tile's
+            // kept bytes, for `rebake_mesh_on_worker`.
+            #[cfg(target_arch = "wasm32")]
+            let on_worker = self
+                .bake_style
+                .clone()
+                .filter(crate::bake_pool::takes)
+                .and_then(|style| {
+                    let bytes = crate::bake_pool::tile_bytes::get(self.source_identity(), tile, decoded.data_hash)?;
+                    Some((style, bytes))
+                });
             // Captured at spawn, compared when the result lands: see
             // `style_epoch`.
             let epoch = self.style_epoch;
             cx.spawn(async move |cx| {
-                let outcome = handle
+                #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+                let mut outcome = handle
                     .spawn_blocking(move || {
                         rebake_tile(
                             decoded,
@@ -12195,6 +12846,21 @@ impl MapView {
                         )
                     })
                     .await;
+                // Only while this rebake is still the one wanted: a fast
+                // multi-level zoom queues a whole-tile worker bake per tile at
+                // each crossing, and one already superseded would only wait
+                // in the workers' queue ahead of the useful ones.
+                #[cfg(target_arch = "wasm32")]
+                if let (Ok(rebaked), Some((style, bytes))) = (outcome.as_mut(), on_worker.as_ref()) {
+                    let wanted = entity
+                        .update(cx, |this, _| {
+                            this.style_epoch == epoch && this.rebakes_in_flight.get(&tile) == Some(&bake_zoom)
+                        })
+                        .unwrap_or(false);
+                    if wanted {
+                        rebake_mesh_on_worker(rebaked, style, bytes, tile, masked).await;
+                    }
+                }
                 let _ = entity.update(cx, |this, cx| {
                     #[cfg(feature = "probe")]
                     let t0 = Instant::now();
@@ -12233,15 +12899,42 @@ impl MapView {
             }
             return;
         };
+        let masked = self.basemap_masked;
         for (tile, plan, ranks) in queued {
             let entity = entity.clone();
             let handle = handle.clone();
+            // In a browser with bake workers, the seed is a worker's whole
+            // mesh when this tile's bytes are kept: 48 seeds in an 8 s
+            // wheel zoom of a fleet page in the browser, each a whole
+            // tile's tessellation and GPU split on the page.
+            #[cfg(target_arch = "wasm32")]
+            let on_worker = self.seed_on_worker(tile);
             cx.spawn(async move |cx| {
                 let sent = (plan.clone(), ranks.clone());
+                // Not for a masked map whose ranks are not classified yet: the
+                // worker's split would carry mask lists the upload drops.
+                #[cfg(target_arch = "wasm32")]
+                if let Some((style, tile_bytes, bake_zoom)) = on_worker.filter(|_| !masked || ranks.classified) {
+                    if let Some(sent_mesh) = crate::bake_pool::bake(&style, &tile_bytes, tile, bake_zoom, masked).await {
+                        let digest = crate::render::bake_transfer::plan_digest(&plan);
+                        if let Some(t) = crate::render::bake_transfer::decode(&sent_mesh).filter(|t| t.plan_digest == digest) {
+                            let mesh = CachedMesh::from_transfer(t, &plan, ranks.clone(), masked);
+                            let weight = weigh_mesh(&mesh);
+                            let _ = entity.update(cx, |this, cx| {
+                                if this.apply_seeded_mesh(tile, (&sent.0, &sent.1), Some((mesh, weight))) {
+                                    crate::bake_pool::note_rebake(|s| &mut s.seed_from_worker);
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
                 let mesh = handle
                     .spawn_blocking(move || {
-                        let mesh =
+                        let mut mesh =
                             tessellate_cached_mesh(&plan, &ranks, crate::render::subdivide::Subdivision::for_tile(tile));
+                        mesh.prepare_split(masked);
                         let bytes = weigh_mesh(&mesh);
                         (mesh, bytes)
                     })
@@ -12255,6 +12948,18 @@ impl MapView {
             })
             .detach();
         }
+    }
+
+    /// What a worker needs to seed `tile`'s mesh (`spawn_queued_seeds`): the
+    /// style, the tile's kept bytes if they are its resident decode's, and
+    /// the zoom its cached plan was baked at. `None` without workers.
+    #[cfg(target_arch = "wasm32")]
+    fn seed_on_worker(&self, tile: TileId) -> Option<(crate::bake_pool::StyleSource, Arc<[u8]>, u8)> {
+        let style = self.bake_style.clone().filter(crate::bake_pool::takes)?;
+        let bake_zoom = self.cache.peek(&tile)?.0;
+        let data_hash = self.decoded_cache.peek(&tile)?.data_hash;
+        let bytes = crate::bake_pool::tile_bytes::get(self.source_identity(), tile, data_hash)?;
+        Some((style, bytes, bake_zoom))
     }
 
     /// Spawns every `finish_queue` job onto the blocking pool and lands it
@@ -12272,26 +12977,73 @@ impl MapView {
             }
             return;
         };
-        for mut job in queued {
+        for job in queued {
             let entity = entity.clone();
             let handle = handle.clone();
+            let (tile, bake_zoom) = (job.tile, job.bake_zoom);
             cx.spawn(async move |cx| {
-                let done = handle
-                    .spawn_blocking(move || {
-                        let bytes = finish_rebake(&mut job);
-                        (job, bytes)
-                    })
-                    .await
-                    .ok();
-                let _ = entity.update(cx, |this, cx| {
-                    if let Some((job, bytes)) = done {
+                // `None`: the job panicked (caught in `run_finish_rebake`) or
+                // the pool dropped it. Its mesh is gone either way.
+                let done = handle.spawn_blocking(move || run_finish_rebake(job)).await.ok().flatten();
+                let _ = entity.update(cx, |this, cx| match done {
+                    Some((job, bytes)) => {
                         if this.apply_finished_rebake(job, bytes) {
                             cx.notify();
                         }
                     }
+                    None => {
+                        this.abandon_finished_rebake(tile, bake_zoom);
+                        cx.notify();
+                    }
                 });
             })
             .detach();
+        }
+    }
+
+    /// A pool-finished paint rewrite or splice that never came back: the job
+    /// panicked or was cancelled, and the resident triangulation it took
+    /// from `mesh_cache` went with it. Clears the tile's in-flight mark, or
+    /// `defer_rebake` would never queue the tile again at this zoom and it
+    /// would stay a bucket behind for good. The `cache` stamp is still
+    /// stale, so the next `plan_for` queues a rebake, and with the mesh gone
+    /// that rebake re-tessellates (`needs_mesh`). The GPU tile, never
+    /// touched, draws until then.
+    fn abandon_finished_rebake(&mut self, tile: TileId, bake_zoom: u8) {
+        if self.rebakes_in_flight.get(&tile) == Some(&bake_zoom) {
+            self.rebakes_in_flight.remove(&tile);
+        }
+        self.rebakes_discarded += 1;
+        self.note_rebake_failure(tile, bake_zoom);
+    }
+
+    /// Counts a failed pool rebake of `tile` at `bake_zoom`
+    /// ([`Self::rebake_failures`]); logs the first failure, and the parking
+    /// at [`REBAKE_FAILURE_LIMIT`], once each.
+    fn note_rebake_failure(&mut self, tile: TileId, bake_zoom: u8) {
+        let n = self.rebake_failures.entry((tile, bake_zoom)).or_insert(0);
+        *n = n.saturating_add(1);
+        if *n == 1 {
+            eprintln!("gpui-maps: the pool's rebake of tile {tile:?} at z{bake_zoom} failed; it will be retried");
+        } else if *n == REBAKE_FAILURE_LIMIT {
+            eprintln!(
+                "gpui-maps: the pool's rebake of tile {tile:?} at z{bake_zoom} failed {n} times; it is parked \
+                 until the style or the tile's data changes, and the tile keeps drawing what it has"
+            );
+        }
+    }
+
+    /// Whether `tile`'s rebake at `bake_zoom` failed [`REBAKE_FAILURE_LIMIT`]
+    /// times and is parked.
+    fn rebake_parked(&self, tile: TileId, bake_zoom: u8) -> bool {
+        self.rebake_failures.get(&(tile, bake_zoom)).is_some_and(|&n| n >= REBAKE_FAILURE_LIMIT)
+    }
+
+    /// `tile`'s decoded data was replaced: its parked rebakes may succeed
+    /// on the new data.
+    fn forget_rebake_failures(&mut self, tile: TileId) {
+        if !self.rebake_failures.is_empty() {
+            self.rebake_failures.retain(|&(t, _), _| t != tile);
         }
     }
 
@@ -12305,7 +13057,7 @@ impl MapView {
         if self.rebakes_in_flight.get(&job.tile) == Some(&job.bake_zoom) {
             self.rebakes_in_flight.remove(&job.tile);
         }
-        let RebakeFinish { tile, bake_zoom, epoch, old_plan, plan, mask, plan_bytes, splice, mesh } = job;
+        let RebakeFinish { tile, bake_zoom, epoch, old_plan, plan, mask, plan_bytes, splice, mesh, .. } = job;
         let current = self.cache.get(&tile).is_some_and(|(_, p, _)| Arc::ptr_eq(p, &old_plan));
         let Some(bytes) = bytes.filter(|_| {
             current
@@ -12318,7 +13070,13 @@ impl MapView {
             return false;
         };
         let outcome = if splice {
-            evict_changed(&mut self.gpu_meshes.borrow_mut(), &[tile]);
+            // The vertex and index counts moved, so the GPU tile is rebuilt
+            // -- but it keeps drawing until its replacement is uploaded
+            // (`gpu_replace`), instead of leaving a stand-in or a hole for
+            // the frames the upload waits.
+            if self.gpu_meshes.borrow().contains(&tile) {
+                self.gpu_replace.insert(tile);
+            }
             self.paint_dirty.remove(&tile);
             self.splice_count += 1;
             PlanOutcome::Spliced
@@ -12404,7 +13162,10 @@ impl MapView {
             return;
         }
         let Some(rebaked) = rebaked else {
+            // Panicked on the pool (or cancelled): counted, so one that
+            // panics every time is parked instead of re-queued each frame.
             self.rebakes_discarded += 1;
+            self.note_rebake_failure(tile, bake_zoom);
             return;
         };
         if rebaked.bake_zoom != self.display_zoom() {
@@ -12490,7 +13251,10 @@ impl MapView {
                         mask: mask.clone(),
                         plan_bytes,
                         splice,
+                        masked: self.basemap_masked,
                         mesh: cached,
+                        #[cfg(test)]
+                        panic_for_test: self.finish_panic_for_test,
                     });
                     return true;
                 }
@@ -12507,7 +13271,8 @@ impl MapView {
             // exists to prevent.
             RebakedMesh::Unchanged if !aligned => return false,
             RebakedMesh::Unchanged => {
-                self.mesh_cache.get_mut(&tile).expect("aligned").mask = mask.clone();
+                let cached = self.mesh_cache.get_mut(&tile).expect("aligned");
+                cached.mask = mask.clone();
                 self.follow_gpu_mask(tile, &mask);
                 PlanOutcome::RebakedUnchanged
             }
@@ -12517,12 +13282,16 @@ impl MapView {
                 }
                 let old_plan = self.cache.get(&tile).map(|(_, p, _)| p.clone());
                 let cached = self.mesh_cache.get_mut(&tile).expect("just checked");
-                crate::render::rewrite_paint_attributes(&mut cached.mesh, &cached.ranges, &plan);
+                cached.mesh.rewrite_paint(&cached.ranges, &plan);
+                cached.split = None;
                 match &old_plan {
                     Some(old_plan) => refresh_extrusion(&mut cached.extrusion, old_plan, &plan),
                     None => cached.extrusion = Arc::new(crate::render::extrusion::tessellate_extrusions(&plan)),
                 }
                 cached.mask = mask.clone();
+                // The split went, and the extrusions may have been
+                // re-tessellated: the entry's weight moved.
+                self.mesh_cache.reweigh(&tile);
                 // A paint rewrite keeps the vertex and index counts, so
                 // the GPU buffers can take a same-size memcpy through
                 // `resolve_paint_dirty_upload` instead of being rebuilt --
@@ -12556,7 +13325,13 @@ impl MapView {
                 PlanOutcome::Spliced
             }
             RebakedMesh::Retessellated(mesh) => {
-                self.evict_changed_meshes(&[tile]);
+                // The old triangulation goes; the GPU tile keeps drawing
+                // until the new one (split on the pool) is uploaded over it.
+                if self.gpu_meshes.borrow().contains(&tile) {
+                    self.gpu_replace.insert(tile);
+                }
+                evict_changed(&mut self.mesh_cache, &[tile]);
+                evict_changed(&mut self.prefetched_meshes, &[tile]);
                 self.paint_dirty.remove(&tile);
                 self.mesh_cache.put_with_bytes(tile, mesh, mesh_bytes);
                 PlanOutcome::Retessellated
@@ -12758,13 +13533,80 @@ impl MapView {
         // would give here (see its doc comment: `tile.z.max(display_zoom())`,
         // and a not-yet-visible prefetch ahead of `display_zoom` is not read
         // through this path).
-        let spacing_zoom = crate::symbol_line::symbol_spacing_zoom(display_zoom, cover_zoom, tile.z);
-        let tile_units_per_px = crate::symbol_line::tile_units_per_px(spacing_zoom, tile.z);
+        // The label warm may have baked this very plan ahead (`WarmPlan`).
+        if let Some(warm) = self.warm_symbol_plans.remove(&tile) {
+            if warm.display_zoom == display_zoom
+                && warm.cover_zoom == cover_zoom
+                && warm.style_epoch == self.style_epoch
+                && Arc::ptr_eq(&warm.decoded, &decoded)
+            {
+                #[cfg(feature = "probe")]
+                crate::render::zoom_probe::note_count("symbol_plan_warm");
+                self.symbol_cache.put(tile, (display_zoom, warm.plan.clone()));
+                return Some(warm.plan);
+            }
+        }
+        let plan = Arc::new(self.bake_symbol_plan(tile, &decoded, display_zoom, cover_zoom));
         #[cfg(feature = "probe")]
         crate::render::zoom_probe::note_count("symbol_plan_sync");
-        let plan = Arc::new(style::match_tile_symbols(&decoded, &self.style, display_zoom, tile_units_per_px));
         self.symbol_cache.put(tile, (display_zoom, plan.clone()));
         Some(plan)
+    }
+
+    /// `tile`'s symbol plan at `display_zoom` for a cover at `cover_zoom`:
+    /// what `symbol_plan_at` bakes on a stale or missing entry.
+    fn bake_symbol_plan(&self, tile: TileId, decoded: &DecodedTile, display_zoom: u8, cover_zoom: u8) -> style::SymbolPlan {
+        let spacing_zoom = crate::symbol_line::symbol_spacing_zoom(display_zoom, cover_zoom, tile.z);
+        let tile_units_per_px = crate::symbol_line::tile_units_per_px(spacing_zoom, tile.z);
+        style::match_tile_symbols(decoded, &self.style, display_zoom, tile_units_per_px)
+    }
+
+    /// The label warm's tiles and symbol plans for the bucket `target`
+    /// (`symbol_pass::LabelWarm`): the flat cover of `camera` at `target`,
+    /// each tile's plan at `target` from `symbol_cache` (a prefetched tile
+    /// is baked there at its own zoom) or from `warm_symbol_plans`, and at
+    /// most one new plan baked here a frame (`WarmPlan`). A tile not
+    /// decoded yet is left out; a tile already warm too.
+    fn warm_label_plans(&mut self, camera: &Camera, target: u8) -> Vec<(TileId, Arc<style::SymbolPlan>)> {
+        let mut at_target = *camera;
+        // Zooming out, the crossing frame is just below `target + 1`, not
+        // at `target` (`symbol_pass::label_warm_zoom`).
+        at_target.zoom = crate::symbol_pass::label_warm_zoom(target, camera.zoom);
+        let cover_zoom = self.cover_tile_zoom_at(at_target.zoom);
+        let request = self.cover_request_at(&at_target);
+        let tiles = crate::render::cover_plan::flat_cover(&at_target, request).tiles;
+        self.warm_symbol_plans.retain(|_, warm| warm.display_zoom == target);
+        let mut baked = false;
+        let mut plans = Vec::new();
+        for tile in tiles {
+            if self.label_warm.is_done(&tile) {
+                continue;
+            }
+            if let Some((zoom, plan)) = self.symbol_cache.peek(&tile) {
+                if *zoom == target {
+                    plans.push((tile, plan.clone()));
+                    continue;
+                }
+            }
+            let Some(decoded) = self.decoded_cache.peek(&tile).cloned() else { continue };
+            if let Some(warm) = self.warm_symbol_plans.get(&tile) {
+                if warm.cover_zoom == cover_zoom && warm.style_epoch == self.style_epoch && Arc::ptr_eq(&warm.decoded, &decoded) {
+                    plans.push((tile, warm.plan.clone()));
+                    continue;
+                }
+            }
+            if baked {
+                continue;
+            }
+            baked = true;
+            let plan = Arc::new(self.bake_symbol_plan(tile, &decoded, target, cover_zoom));
+            self.warm_symbol_plans.insert(
+                tile,
+                WarmPlan { display_zoom: target, cover_zoom, style_epoch: self.style_epoch, decoded, plan: plan.clone() },
+            );
+            plans.push((tile, plan));
+        }
+        plans
     }
 
     /// The basemap labels' tiles and symbol plans at `canonical`, the
@@ -12823,8 +13665,9 @@ impl MapView {
     /// whole-tile tessellations and only them.
     fn splice_cached_mesh(&mut self, tile: TileId, old: &PaintPlan, new: &Arc<PaintPlan>) -> bool {
         let Some(cached) = self.mesh_cache.get_mut(&tile) else { return false };
-        if !crate::render::splice_changed_ops(
-            &mut cached.mesh,
+        let had_split = cached.split.take().is_some();
+        // The kept mesh's splice also takes `new`'s paint.
+        if !cached.mesh.splice_changed_ops(
             &mut cached.ranges,
             old,
             new,
@@ -12835,9 +13678,12 @@ impl MapView {
             // see `render::splice_changed_ops`.
             crate::render::subdivide::Subdivision::for_tile(tile),
         ) {
+            if had_split {
+                // The mesh is as it was, but its split is gone.
+                self.mesh_cache.reweigh(&tile);
+            }
             return false;
         }
-        crate::render::rewrite_paint_attributes(&mut cached.mesh, &cached.ranges, new);
         refresh_extrusion(&mut cached.extrusion, old, new);
         // The one `get_mut` in this crate that changes how BIG a value is
         // rather than what is in it: `splice_changed_ops` cuts ops out of
@@ -13286,6 +14132,8 @@ impl MapView {
             let masked = self.basemap_masked;
             let epoch = self.style_epoch;
             let source_epoch = self.source_epoch;
+            let bake_style = self.bake_style.clone();
+            let source_id = self.source_identity();
             // `tile` is the `TileId` this fetch was spawned for -- see
             // `bake_tile`'s doc comment for why this is a plain scalar by
             // the time it reaches there, not the `TileId` itself.
@@ -13300,7 +14148,7 @@ impl MapView {
                 // into the same `anyhow::Error` a fetch or decode failure
                 // produces, and hand the one outcome back to the UI thread
                 // for `apply_tile_outcome` to act on.
-                let join = handle.spawn(fetch_and_bake(source, tile, style, bake_zoom, tile_units_per_px, masked));
+                let join = handle.spawn(fetch_and_bake(source, source_id, tile, style, bake_style, bake_zoom, tile_units_per_px, masked));
                 let outcome = match join.await {
                     Ok(result) => result,
                     Err(join_err) => Err(anyhow::anyhow!("tile fetch task panicked: {join_err}")),
@@ -13550,10 +14398,11 @@ impl MapView {
         let id = request.id;
         cx.spawn(async move |cx| {
             let join = handle.spawn(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(15))
-                    .build()
-                    .map_err(|e| format!("{e:#}"))?;
+                let builder = reqwest::Client::builder();
+                // No request timeout on the browser's fetch.
+                #[cfg(not(target_arch = "wasm32"))]
+                let builder = builder.timeout(Duration::from_secs(15));
+                let client = builder.build().map_err(|e| format!("{e:#}"))?;
                 let response = client.get(&request.url).send().await.map_err(|e| format!("{e:#}"))?;
                 response.bytes().await.map(|bytes| bytes.to_vec()).map_err(|e| format!("{e:#}"))
             });
@@ -14280,7 +15129,7 @@ struct LiveStoryCache {
 /// the faces the video draws them in (Task 20 review F1). Built on the
 /// first story frame; never touched without one.
 fn live_story_fonts(fonts: &mut Option<crate::capture::session::FontState>) -> &mut crate::capture::session::FontState {
-    crate::capture::session::fonts_for(fonts, &Some(crate::story::validate::shipped_label_fonts()))
+    crate::capture::session::fonts_for(fonts, &Some(crate::capture::shipped_label_fonts()))
 }
 
 /// Brings `cache` up to `frame` for this paint: `false` (and the cache
@@ -15333,14 +16182,31 @@ fn resolve_paint_dirty_upload(
     if !paint_dirty.contains(&tile) {
         return;
     }
-    if let Some(cached_mesh) = mesh_cache.get(&tile) {
+    if mesh_cache.contains(&tile) {
         let Some(gpu) = gpu else { return };
         let Some(cached_tile) = gpu_meshes.get(&tile) else { return };
-        if !extrusion_shape_matches(cached_tile.extrusion.as_ref(), &cached_mesh.extrusion) {
+        // The split made on the pool beside the paint rewrite, when there
+        // is one: the write is then only an upload.
+        let shape_ok = mesh_cache.peek(&tile).is_some_and(|m| extrusion_shape_matches(cached_tile.extrusion.as_ref(), &m.extrusion));
+        let prepared = if shape_ok { mesh_cache.get_mut(&tile).and_then(|m| m.split.take()) } else { None };
+        let had_split = prepared.is_some();
+        let Some(cached_mesh) = mesh_cache.peek(&tile) else { return };
+        let written = if !shape_ok {
+            None
+        } else {
+            Some(
+                prepared
+                    .and_then(|p| gpu.pipeline.write_prepared_split(&gpu.ctx, &cached_tile.buffers, p.prepared.split))
+                    .unwrap_or_else(|| {
+                        gpu.pipeline.write_kept_vertex_buffer(&gpu.ctx, &cached_tile.buffers, &cached_mesh.mesh, &cached_mesh.ranges)
+                    }),
+            )
+        };
+        if written.is_none() {
             // The extrusions were re-tessellated (their feature set moved):
             // no in-place write can fix them, so reinstall the tile.
             gpu_meshes.remove(&tile);
-        } else if !gpu.pipeline.write_vertex_buffer(&gpu.ctx, &cached_tile.buffers, &cached_mesh.mesh) {
+        } else if written == Some(false) {
             // A split tile whose new paint no longer fits its buffers in
             // place (its fill colour table grew a row): rebuild it from
             // `mesh_cache` next frame, exactly as the branch below does.
@@ -15348,6 +16214,9 @@ fn resolve_paint_dirty_upload(
         } else if let Some(extrusion) = &cached_tile.extrusion {
             // Same shape, new colours or heights: a table write.
             gpu.pipeline.write_extrusion_table(&gpu.ctx, extrusion, &cached_mesh.extrusion);
+        }
+        if had_split {
+            mesh_cache.reweigh(&tile);
         }
         paint_dirty.remove(&tile);
     } else {
@@ -16329,7 +17198,7 @@ impl gpui::Element for MapView {
         // frame test below, so a follower nobody notified still owes the
         // pass its new camera needs.
         self.camera_link_frame(false);
-        // Off macOS the map is an image in gpui's scene, which is rebuilt
+        // Off macOS (and in a browser until its layer exists) the map is an image in gpui's scene, which is rebuilt
         // every frame: the newest one is painted on every paint, skipped GPU
         // pass or not.
         if !self.hidden && self.present_in_scene() {
@@ -16357,6 +17226,11 @@ impl gpui::Element for MapView {
         #[cfg(not(target_os = "macos"))]
         {
             self.window_scale_factor = window.scale_factor();
+            #[cfg(target_arch = "wasm32")]
+            if self.web_layer_wanted() {
+                self.paint_web_layer(bounds, placement, window, cx);
+                return;
+            }
             self.render_offscreen_live(bounds, placement, window, cx);
         }
         #[cfg(target_os = "macos")]
@@ -16393,9 +17267,18 @@ impl MapView {
         let width = ((f32::from(bounds.size.width) * scale).round() as u32).max(1);
         let height = ((f32::from(bounds.size.height) * scale).round() as u32).max(1);
         let Some(frame) = OffscreenFrame::new(width, height, scale) else { return };
+        // A browser hands out its GPU through promises, which a blocking wait
+        // on the page's only thread never sees resolve: start the request
+        // once, draw nothing until it lands, and repaint when it does.
+        #[cfg(target_arch = "wasm32")]
+        if self.gpu.borrow().is_none() {
+            self.start_gpu_headless_web(window, cx);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Err(err) = self.ensure_gpu_headless() {
             if self.offscreen.note_failed() {
-                eprintln!("gpui-maps: no GPU for the map, it will not render: {err:#}");
+                crate::exec::warn(&format!("gpui-maps: no GPU for the map, it will not render: {err:#}"));
             }
             return;
         }
@@ -16409,11 +17292,16 @@ impl MapView {
         let Some(entity) = self.self_handle.clone() else { return };
         let window_handle = window.window_handle();
         self.offscreen.begin_read();
+        #[cfg(not(target_arch = "wasm32"))]
         let read = cx.background_executor().spawn(async move { grab.read_bgra() });
+        // A browser's GPU objects stay on the page's thread, and its buffer
+        // map resolves on the event loop: read back there, asynchronously.
+        #[cfg(target_arch = "wasm32")]
+        let read = grab.read_bgra_async();
         cx.spawn(async move |cx| {
             let frame = read.await;
             if let Err(err) = &frame {
-                eprintln!("gpui-maps: a map frame could not be read back: {err}");
+                crate::exec::warn(&format!("gpui-maps: a map frame could not be read back: {err}"));
             }
             let _ = entity.update(cx, |view, _| view.offscreen.finish_read(frame.ok()));
             let _ = window_handle.update(cx, |_, window, _| window.refresh());
@@ -16436,6 +17324,10 @@ impl MapView {
         target: FrameTarget,
         cx: &mut gpui::App,
     ) -> Option<crate::render::frame_grab::FrameGrab> {
+        // When this frame began: the label warm spends what is left of
+        // `symbol_pass::LABEL_WARM_FRAME` after the frame's own work.
+        let frame_started = crate::timing::Instant::now();
+        self.label_warm_interval.tick(frame_started);
         #[cfg(feature = "probe")]
         let mut lap = crate::render::alloc::PhaseLap::default();
         // An offscreen frame's own pixel size, which stands in for the
@@ -16883,6 +17775,31 @@ impl MapView {
             // zoom, the capture's bucket), no mesh seeded -- never drawn.
             self.ensure_visible_tiles_requested(cx, &cover, TileRequest::Prefetch);
         }
+        // The label warm (`symbol_pass::LabelWarm`): while the camera zooms
+        // toward the next bucket, that bucket's tiles and plans, for the
+        // shaping ahead at the end of this frame. Not under a story frame
+        // or on the globe.
+        // `GPUI_MAP_LABEL_WARM=off` in a probe build: the before of a
+        // measurement, in the same binary.
+        #[cfg(feature = "probe")]
+        let label_warm_on = std::env::var_os("GPUI_MAP_LABEL_WARM").is_none_or(|v| v != "off");
+        #[cfg(not(feature = "probe"))]
+        let label_warm_on = true;
+        let label_warm_target = self.label_warm.target(
+            self.camera_control.camera().zoom,
+            label_warm_on && story_symbols.is_none() && !symbol_globe.is_globe() && !self.basemap_symbols_hidden,
+        );
+        let label_warm_camera = {
+            let mut warm_camera = label_frame.camera;
+            if let Some(target) = label_warm_target {
+                warm_camera.zoom = crate::symbol_pass::label_warm_zoom(target, label_frame.camera.zoom);
+            }
+            warm_camera
+        };
+        let label_warm_plans = match label_warm_target {
+            Some(target) => self.warm_label_plans(&label_frame.camera, target),
+            None => Vec::new(),
+        };
         #[cfg(feature = "probe")]
         lap.lap(crate::render::alloc::PaintPhase::SymbolPlan);
 
@@ -16940,10 +17857,18 @@ impl MapView {
         // never blanks the basemap. One whose triangulation `mesh_cache`
         // no longer holds cannot be rebuilt here; it is evicted (to re-seed
         // from its plan) at most one a frame.
+        //
+        // A tile whose triangulation changed shape (`gpu_replace`: a
+        // splice or re-tessellation landed from the pool) is rebuilt the
+        // same way: its old buffers draw until the new ones replace them.
         self.mask_reinstall.retain(|tile| gpu_meshes.contains(tile));
+        self.gpu_replace.retain(|tile| gpu_meshes.contains(tile));
         let mut mask_evicted = false;
         for &tile in &upload_set {
-            if gpu_meshes.contains(&tile) && self.mask_reinstall.contains(&tile) && !self.awaiting_classification(tile) {
+            let replace = self.gpu_replace.contains(&tile);
+            if gpu_meshes.contains(&tile)
+                && (replace || (self.mask_reinstall.contains(&tile) && !self.awaiting_classification(tile)))
+            {
                 let within_budget = uploads_this_frame == 0 || upload_started.elapsed() < MESH_UPLOAD_BUDGET;
                 let rebuildable = plans.get(&tile).cloned().flatten().is_some()
                     && self.mesh_cache.peek(&tile).is_some_and(CachedMesh::draws_anything);
@@ -16952,9 +17877,11 @@ impl MapView {
                     // replaces the entry.
                     gpu_meshes.remove(&tile);
                     self.mask_reinstall.remove(&tile);
+                    self.gpu_replace.remove(&tile);
                 } else if !rebuildable && !mask_evicted {
                     gpu_meshes.remove(&tile);
                     self.mask_reinstall.remove(&tile);
+                    self.gpu_replace.remove(&tile);
                     self.paint_dirty.remove(&tile);
                     mask_evicted = true;
                     continue;
@@ -16962,7 +17889,23 @@ impl MapView {
                     uploads_deferred = true;
                 }
             }
+            if gpu_meshes.contains(&tile) && self.gpu_replace.contains(&tile) {
+                // Its replacement waits for a later frame's budget: the old
+                // buffers keep drawing, and a paint write would not fit
+                // them (the replacement carries the latest paint anyway).
+                continue;
+            }
             if gpu_meshes.contains(&tile) {
+                // A pending paint write takes its share of the same budget:
+                // past it the old paint draws one more frame, as it did
+                // while the rewrite was on the pool.
+                if self.paint_dirty.contains(&tile) {
+                    if uploads_this_frame > 0 && upload_started.elapsed() >= MESH_UPLOAD_BUDGET {
+                        uploads_deferred = true;
+                        continue;
+                    }
+                    uploads_this_frame += 1;
+                }
                 // Already uploaded at full resolution. If `plan_for` just
                 // rewrote this tile's `mesh_cache` entry in place (a
                 // paint-only zoom crossing -- see its doc comment), the GPU
@@ -17026,7 +17969,20 @@ impl MapView {
                 let gpu = self.gpu.borrow();
                 let Some(gpu) = gpu.as_ref() else { continue };
                 let ranks = gated_mask_ranks(basemap_masked, &cached_mesh.mask);
-                let buffers = gpu.pipeline.install_basemap_mesh_masked(&gpu.ctx, &cached_mesh.mesh, &cached_mesh.ranges, &ranks);
+                // Split on the pool when it can be (a crossing's rebake):
+                // only the upload is left here. Otherwise split now.
+                // Re-weighed whenever a split WAS there: one made for other
+                // ranks is dropped, not used, and its bytes leave too.
+                let had_split = self.mesh_cache.peek(&tile).is_some_and(|m| m.split.is_some());
+                let prepared = self.mesh_cache.get_mut(&tile).and_then(|m| m.take_split_for(&ranks));
+                let Some(cached_mesh) = self.mesh_cache.peek(&tile) else { continue };
+                let buffers = match prepared {
+                    Some(prepared) => gpu.pipeline.install_basemap_prepared(&gpu.ctx, prepared),
+                    None => {
+                        crate::bake_pool::note_frame_split();
+                        gpu.pipeline.install_basemap_kept_masked(&gpu.ctx, &cached_mesh.mesh, &cached_mesh.ranges, &ranks)
+                    }
+                };
                 let model = crate::render::combined_tile_matrix(self.camera_control.camera(), tile, MVT_EXTENT as f32).to_cols_array_2d();
                 let dash_scale = crate::render::dash_scale(self.camera_control.camera(), tile, MVT_EXTENT as f32);
                 // `globe.for_tile(tile)`, not `globe_frame(&self.camera)`:
@@ -17040,6 +17996,10 @@ impl MapView {
                 note_extrusion_budget(tile, &cached_mesh.extrusion);
                 let extrusion = gpu.pipeline.create_extrusion_buffers(&gpu.ctx, &cached_mesh.extrusion);
                 gpu_meshes.put(tile, Arc::new(CachedTile::new(buffers, model_bind_group, model_buffer, ranks, extrusion)));
+                if had_split {
+                    // The split's bytes left with the upload.
+                    self.mesh_cache.reweigh(&tile);
+                }
                 #[cfg(feature = "probe")]
                 crate::render::zoom_probe::note_count("mesh_uploaded");
                 // Mark this tile as already current for the camera it was just
@@ -18324,7 +19284,7 @@ impl MapView {
                     |tile| {
                         absent.contains(&tile)
                             || unclassified.contains(&tile)
-                            || mesh_cache.peek(&tile).is_some_and(|m| m.mesh.indices.is_empty())
+                            || mesh_cache.peek(&tile).is_some_and(|m| m.mesh.is_empty())
                     },
                 );
                 if step == crate::overlay::host::MaskStep::Waiting {
@@ -19158,10 +20118,11 @@ impl MapView {
         // here they are only culled and projected.
         let mut overlay_line_symbols: Vec<(
             f32,
+            u64,
             Arc<crate::overlay::line_symbols::LineSymbolLayout>,
             crate::overlay::line_symbols::SharedAnchors,
         )> = Vec::new();
-        let overlay_symbol_features: Vec<(f32, &crate::overlay::OverlayFeature)> = {
+        let overlay_symbol_features: Vec<(f32, u64, &crate::overlay::OverlayFeature)> = {
             let mut flat = Vec::new();
             let mut base = 0usize;
             let zoom = self.camera_control.camera().zoom;
@@ -19178,7 +20139,7 @@ impl MapView {
                     });
                 let (line_key, feature_base) = overlay_symbol_keys(base, line_symbols.is_some());
                 if let (Some((layout, anchors)), Some(key)) = (line_symbols, line_key) {
-                    overlay_line_symbols.push((key, layout, anchors));
+                    overlay_line_symbols.push((key, crate::render::label_fade::fade_id(3, &*drawn.snapshot.source), layout, anchors));
                 }
                 base = feature_base;
                 // A source with no label or icon anywhere offers nothing
@@ -19187,8 +20148,10 @@ impl MapView {
                 // `base` still advances, so the sort keys of the sources
                 // after it are unchanged.
                 if drawn.snapshot.has_symbols {
+                    // `symbol_pass::overlay_fade_tag`: steady per source.
+                    let source_tag = crate::render::label_fade::fade_id(3, &*drawn.snapshot.source);
                     for feature in drawn.snapshot.features.iter() {
-                        flat.push(((base + feature.index) as f32, feature));
+                        flat.push(((base + feature.index) as f32, source_tag, feature));
                     }
                 }
                 if drawn.snapshot.has_symbols || base > run_start {
@@ -19225,7 +20188,7 @@ impl MapView {
             };
             let display_zoom = crate::overlay::line_symbols::bake_zoom_for(camera.zoom);
             let atlas = (icon_atlas_width, icon_atlas_height);
-            for (sort_key, layout, anchors) in &overlay_line_symbols {
+            for (sort_key, source_tag, layout, anchors) in &overlay_line_symbols {
                 let Some(rect) = icon_rects.get(&layout.icon_image).copied() else { continue };
                 let icon_size = layout.icon_size_at(display_zoom);
                 let bypass = layout.bypasses_collision();
@@ -19245,6 +20208,9 @@ impl MapView {
                     {
                         continue;
                     }
+                    // `render::label_fade`'s tag: the anchor's world position in
+                    // its source, a soft tag (see `line_symbol_fade_tag`).
+                    let fade_tag = Some(crate::symbol_pass::line_symbol_fade_tag(*source_tag, anchor.at));
                     let Some((icon, icon_box)) = crate::symbol_pass::line_symbol_icon(
                         &rect,
                         (screen_x, screen_y),
@@ -19264,6 +20230,7 @@ impl MapView {
                             glyphs: None,
                             text_box: None,
                             text_clip: None,
+                            fade_tag,
                             text_clip_behind_icons: false,
                         });
                         continue;
@@ -19280,6 +20247,7 @@ impl MapView {
                         icon_box: Some(icon_box),
                         text_box: None,
                         icons: vec![icon],
+                        fade_tag,
                         text_clip_behind_icons: false,
                         placement: PlacementCandidate {
                             layer_index: OVERLAY_COLLISION_LAYER_INDEX,
@@ -19457,13 +20425,21 @@ impl MapView {
         // build via `render::label_plan::label_draw_plan`, so this frame's
         // split cannot silently stop matching the browser's. See that
         // module's doc comment for the defect it replaces.
+        #[cfg(feature = "probe")]
+        let place_t0 = crate::timing::Instant::now();
         let crate::render::label_plan::LabelDrawPlan {
             mut icon_instances,
-            mut symbol_text,
+            icon_fade_tags,
+            symbol_text,
+            text_fade_tags,
             mut glyph_instances,
             symbols_placed: _,
             overlay_sort_keys,
         } = crate::render::label_plan::label_draw_plan(symbol_candidates, bypassed, &mut gpu.collision_index);
+        #[cfg(feature = "probe")]
+        crate::render::zoom_probe::note_extra("in_place_plan", place_t0.elapsed().as_nanos() as u64);
+        #[cfg(feature = "probe")]
+        let place_t1 = crate::timing::Instant::now();
         // Placed overlay labels and icons, per source: `source_draw_stats`.
         self.overlay_source_draws.add_placed_symbols(&overlay_symbol_runs, &overlay_sort_keys);
         // New glyph rasters for glyphon, under a per-frame allowance: a
@@ -19471,12 +20447,15 @@ impl MapView {
         // rather than rastering inside one `prepare`. See
         // `render::text_glyph_budget`. Before the fade below, so a deferred
         // label's fade starts on the frame its text first draws.
+        // Each label with its fade tag, so the budget's `retain` keeps the
+        // two in step; split again after the fade.
+        let mut tagged_text: Vec<_> = symbol_text.into_iter().zip(text_fade_tags).collect();
         let text_deferred = {
             let shape_cache = &gpu.label_shape_cache;
             gpu.text_glyph_budget.admit(
-                &mut symbol_text,
+                &mut tagged_text,
                 crate::render::text_glyph_budget::NEW_GLYPHS_PER_FRAME,
-                |((key, ..), _)| shape_cache.get(key).map(|shaped| shaped.glyph_keys.as_slice()),
+                |(((key, ..), _), _)| shape_cache.get(key).map(|shaped| shaped.glyph_keys.as_slice()),
             )
         };
         if text_deferred > 0 {
@@ -19488,21 +20467,28 @@ impl MapView {
         // and nearest position -- see `render::label_fade`. Applied to the
         // map's own symbols only: the attribution and debug text appended
         // below never fade.
+        #[cfg(feature = "probe")]
+        crate::render::zoom_probe::note_extra("in_place_budget", place_t1.elapsed().as_nanos() as u64);
+        #[cfg(feature = "probe")]
+        let place_t2 = crate::timing::Instant::now();
         {
             use crate::render::label_fade::fade_id;
             let now_s = gpu.label_fade_origin.elapsed().as_secs_f64();
             let fade = &mut gpu.label_fade;
             fade.begin_frame(now_s, 0.1 * physical_viewport_width.max(physical_viewport_height));
-            for ((key, left, top, color, _, halo_color, _), _) in symbol_text.iter_mut() {
-                let opacity = fade.opacity(fade_id(0, &(&key.0, &key.4)), *left, *top);
+            for (((key, left, top, color, _, halo_color, _), _), tag) in tagged_text.iter_mut() {
+                let opacity = fade.opacity_tagged(fade_id(0, &(&key.0, &key.4)), *tag, *left, *top);
                 color.a *= opacity;
                 halo_color.a *= opacity;
             }
-            for (kind, quads) in [(1u8, &mut icon_instances), (2u8, &mut glyph_instances)] {
-                for quad in quads.iter_mut() {
-                    let id = fade_id(kind, &[quad.uv_min.0.to_bits(), quad.uv_min.1.to_bits(), quad.uv_max.0.to_bits(), quad.uv_max.1.to_bits()]);
-                    quad.opacity *= fade.opacity(id, quad.screen_x, quad.screen_y);
-                }
+            let quad_id = |kind: u8, quad: &IconInstance| {
+                fade_id(kind, &[quad.uv_min.0.to_bits(), quad.uv_min.1.to_bits(), quad.uv_max.0.to_bits(), quad.uv_max.1.to_bits()])
+            };
+            for (quad, tag) in icon_instances.iter_mut().zip(&icon_fade_tags) {
+                quad.opacity *= fade.opacity_tagged(quad_id(1, quad), *tag, quad.screen_x, quad.screen_y);
+            }
+            for quad in glyph_instances.iter_mut() {
+                quad.opacity *= fade.opacity(quad_id(2, quad), quad.screen_x, quad.screen_y);
             }
             // Capped, not raw `fade.end_frame()`: a still-fading label used
             // to wake `request_animation_frame` on EVERY frame, which drew
@@ -19562,6 +20548,10 @@ impl MapView {
         // `self.source.attribution()` block below. A `Vec` (rather than an
         // `Option`) because `PlatePipeline::render` already takes a slice,
         // and a second plate-drawing caller costs nothing extra this way.
+        #[cfg(feature = "probe")]
+        crate::render::zoom_probe::note_extra("in_place_fade", place_t2.elapsed().as_nanos() as u64);
+        let mut symbol_text: Vec<(LabelDraw, Option<CollisionBox>)> =
+            tagged_text.into_iter().map(|(text, _)| text).collect();
         let mut plate_instances: Vec<PlateInstance> = Vec::new();
         #[cfg(feature = "probe")]
         lap.lap(crate::render::alloc::PaintPhase::Placement);
@@ -20108,30 +21098,46 @@ impl MapView {
                 gpu.text_glyph_budget.confirm();
                 true
             } else {
-                let text_areas = crate::symbol_pass::text_areas(
-                    &symbol_text,
-                    &gpu.label_shape_cache,
-                    physical_viewport_width,
-                    physical_viewport_height,
-                );
                 #[cfg(feature = "probe")]
                 let t_glyphon = Instant::now();
-                let prepared = gpu.glyphon_text_renderer.prepare(
+                let prepared = crate::symbol_pass::prepare_label_text(
+                    &mut gpu.glyphon_text_renderer,
                     &gpu.ctx.device,
                     &gpu.ctx.queue,
                     &mut gpu.glyphon_font_system,
                     &mut gpu.glyphon_atlas,
                     &gpu.glyphon_viewport,
-                    text_areas,
                     &mut gpu.glyphon_swash_cache,
+                    &symbol_text,
+                    &gpu.label_shape_cache,
+                    physical_viewport_width,
+                    physical_viewport_height,
+                    &|| {
+                        glyphon::TextAtlas::with_color_mode(
+                            &gpu.ctx.device,
+                            &gpu.ctx.queue,
+                            &gpu.glyphon_cache,
+                            gpu.color_format,
+                            glyphon::ColorMode::Web,
+                        )
+                    },
+                    Some(crate::symbol_pass::TEXT_ATLAS_SIDE),
+                    halo_raster_allowance(!self.frame_grabs.is_empty()),
                 );
 
                 #[cfg(feature = "probe")]
                 crate::render::zoom_probe::note_extra("in_text_glyphon", t_glyphon.elapsed().as_nanos() as u64);
                 match prepared {
-                    Ok(()) => {
+                    Ok(_) => {
                         gpu.text_glyph_budget.confirm();
-                        gpu.glyphon_prepared_signature = Some(signature);
+                        // A halo the raster allowance put off: draw (and
+                        // prepare) another frame until it is rastered.
+                        if crate::symbol_pass::halo_rasters_deferred(&gpu.label_shape_cache) > 0 {
+                            gpu.glyphon_prepared_signature = None;
+                            host.request_animation_frame();
+                        } else {
+                            gpu.glyphon_prepared_signature = Some(signature);
+                        }
                         true
                     }
                     Err(err) => {
@@ -20564,7 +21570,12 @@ impl MapView {
         // Bounds the shaped-label cache: keeps everything this frame drew,
         // and once over the cap drops what it didn't (a long pan otherwise
         // accumulates every place name that ever crossed the viewport). Also
-        // resets the per-frame touched set for the next frame.
+        // resets the per-frame touched set for the next frame. A warm that
+        // ends on this frame (its grace is over, or the crossing) ends
+        // first, so this trim already drops what it shaped.
+        if label_warm_target.is_none() && self.label_warm.is_active() {
+            self.label_warm.end(&mut gpu.label_shape_cache);
+        }
         gpu.label_shape_cache.end_frame();
 
         if let Some(timer) = gpu.pass_timer.as_ref() {
@@ -20617,6 +21628,40 @@ impl MapView {
         crate::render::alloc::note_frame_draw_calls();
         if let Some(surface_texture) = surface_texture {
             gpu.ctx.queue.present(surface_texture);
+        }
+        // The label warm, after the frame is on the queue: the coming
+        // bucket's labels, shaped a budget a frame (`symbol_pass::LabelWarm`).
+        {
+            #[cfg(feature = "probe")]
+            let t_warm = crate::timing::Instant::now();
+            let gpu = &mut *gpu;
+            let _warmed = self.label_warm.run(
+                label_warm_target,
+                &label_warm_camera,
+                label_frame.size_scale,
+                label_warm_plans.iter().map(|(tile, plan)| (*tile, &**plan)),
+                &mut gpu.glyphon_font_system,
+                &mut gpu.label_shape_cache,
+                crate::symbol_pass::label_warm_budget_in(frame_started.elapsed(), self.label_warm_interval.interval()),
+            );
+            // A warm that ended leaves no plan baked ahead: the crossing
+            // frame took what it needed before this point, and the rest
+            // would hold their decoded tiles.
+            if !self.label_warm.is_active() && !self.warm_symbol_plans.is_empty() {
+                self.warm_symbol_plans.clear();
+            }
+            // A running warm: one frame just past its grace, which ends it
+            // if the zoom has stopped (a frame drawn before then for any
+            // other reason queues the next).
+            let wake = label_warm_wake_s(self.label_warm.grace_left(crate::timing::Instant::now()));
+            if let (Some(_), FrameHost::Window(window)) = (wake, &mut *host) {
+                altitude::schedule_altitude_redraw(wake, &mut self.label_warm_wake_at, self.self_handle.as_ref(), window, cx);
+            }
+            #[cfg(feature = "probe")]
+            {
+                crate::render::zoom_probe::note_extra("label_warm", t_warm.elapsed().as_nanos() as u64);
+                crate::render::zoom_probe::note_extra("label_warm_shaped", _warmed as u64 * 1_000_000);
+            }
         }
         #[cfg(feature = "probe")]
         lap.lap(crate::render::alloc::PaintPhase::SubmitPresent);
@@ -20984,7 +22029,8 @@ impl gpui::Element for MapViewElement {
                 prepaint,
                 window,
                 cx,
-            )
+            );
+            view.emit_camera_moved(cx);
         })
     }
 }
@@ -21024,6 +22070,25 @@ impl gpui::Render for MapView {
 }
 
 impl gpui::EventEmitter<crate::overlay::FeatureEvent> for MapView {}
+
+/// What a [`MapView`] tells its host about its camera
+/// (`cx.subscribe(&map, |host, map, event, cx| ...)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum CameraEvent {
+    /// The camera differs from the last one emitted: the map was panned,
+    /// zoomed, rotated, tilted, animated, resized, or its globe switched.
+    /// Once per frame at most. A host keeping UI on a place re-reads
+    /// [`MapView::screen_point`] here.
+    ///
+    /// Sent after the frame is painted (an ease or a glide advances the
+    /// camera inside the paint), so UI the host moves here lands on the
+    /// next frame: one frame behind the map while it moves, exact once it
+    /// stops.
+    Moved(crate::render::Camera),
+}
+
+impl gpui::EventEmitter<CameraEvent> for MapView {}
 
 /// What changed between two hover states.
 #[derive(Debug, Clone, PartialEq)]
@@ -21781,6 +22846,128 @@ mod tests {
         panic!("the label pass never settled");
     }
 
+    /// A worker bake gives the page the mesh the in-place bake makes, bit
+    /// for bit: the bytes of the worker's transfer, decoded into the
+    /// page's `BakedTile`, encode back to the same bytes as the in-place
+    /// bake's own mesh, for real tiles in every vendored keyless style,
+    /// masked and not. Truncated bytes are refused, never misread.
+    #[test]
+    fn a_worker_bake_gives_the_in_place_bake_s_mesh_bit_for_bit() {
+        let mut checked = 0;
+        for (fixture, tile) in [
+            ("singapore_z14.pbf", TileId { z: 14, x: 12918, y: 8134 }),
+            ("shinjuku_z14.pbf", TileId { z: 14, x: 14549, y: 6450 }),
+            ("manhattan_z14.pbf", TileId { z: 14, x: 4823, y: 6160 }),
+        ] {
+            let bytes = std::fs::read(format!("{}/benches/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
+            for name in ["liberty-style.json", "protomaps-basemap-style.json"] {
+                let style_bytes = std::fs::read(format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"))).expect("style");
+                let style = crate::style_spec::parse_and_compile(&style_bytes).expect("compiles");
+                for masked in [false, true] {
+                    let decoded = crate::mvt::decode(bytes.clone()).expect("decodes");
+                    let mut in_place = bake_tile(
+                        decoded,
+                        &style,
+                        14,
+                        1.0,
+                        crate::render::subdivide::Subdivision::for_tile(tile),
+                        masked,
+                    );
+                    in_place.mesh.prepare_split(masked);
+                    in_place.weights.mesh = weigh_mesh(&in_place.mesh);
+                    let expected = crate::render::bake_transfer::encode(&in_place.mesh.to_transfer(&in_place.plan));
+                    let sent = crate::render::bake_transfer::bake_mesh_bytes(bytes.clone(), tile, &style, 14, masked).expect("bakes");
+                    assert_eq!(sent, expected, "{fixture} {name} masked={masked}: the worker's bytes");
+                    let page = bake_tile_from_transfer(
+                        crate::mvt::decode(bytes.clone()).expect("decodes"),
+                        &style,
+                        14,
+                        1.0,
+                        masked,
+                        &sent,
+                    )
+                    .expect("the page takes it");
+                    assert_eq!(
+                        crate::render::bake_transfer::encode(&page.mesh.to_transfer(&page.plan)),
+                        expected,
+                        "{fixture} {name} masked={masked}: the page's mesh"
+                    );
+                    // Weights count capacity, and a decoded buffer has none to
+                    // spare: the page's mesh weighs at most the in-place one.
+                    assert_eq!(
+                        BakedWeights { mesh: 0, ..page.weights },
+                        BakedWeights { mesh: 0, ..in_place.weights },
+                        "{fixture} {name}: the same plan weights"
+                    );
+                    assert!(page.weights.mesh <= in_place.weights.mesh, "{fixture} {name}: no heavier");
+                    assert_eq!(*page.plan, *in_place.plan, "{fixture} {name}: the same plan");
+                    assert!(page.mesh.split.is_some() == in_place.mesh.split.is_some());
+                    assert!(crate::render::bake_transfer::decode(&sent[..sent.len() - 1]).is_none(), "truncated");
+                    assert!(crate::render::bake_transfer::decode(&sent[4..]).is_none(), "no magic");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 12);
+    }
+
+    /// The worker compiles the style and decodes the tile in its own wasm
+    /// instance, with its own hasher seeds: the page must still take its
+    /// mesh. Two compiles and two decodes here, as there.
+    #[test]
+    fn a_worker_mesh_from_its_own_compile_and_decode_is_taken() {
+        let tile = TileId { z: 14, x: 12918, y: 8134 };
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/benches/fixtures/singapore_z14.pbf")).expect("fixture");
+        for name in ["liberty-style.json", "protomaps-basemap-style.json"] {
+            let style_bytes = std::fs::read(format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"))).expect("style");
+            for masked in [false, true] {
+                let worker_style = crate::style_spec::parse_and_compile(&style_bytes).expect("compiles");
+                let sent = crate::render::bake_transfer::bake_mesh_bytes(bytes.clone(), tile, &worker_style, 14, masked)
+                    .expect("bakes");
+                let page_style = crate::style_spec::parse_and_compile(&style_bytes).expect("compiles");
+                let decoded = crate::mvt::decode(bytes.clone()).expect("decodes");
+                let (_, from_worker) = bake_tile_with_transfer(
+                    decoded,
+                    &page_style,
+                    14,
+                    1.0,
+                    masked,
+                    crate::render::subdivide::Subdivision::for_tile(tile),
+                    crate::render::bake_transfer::decode(&sent),
+                );
+                assert!(from_worker, "{name} masked={masked}: the page takes the worker's mesh");
+            }
+        }
+    }
+
+    /// A host that edits a compiled style after giving its JSON (a host may
+    /// trim layers for some screens) gets the page's own mesh, never the
+    /// worker's mesh of the unedited style: the plan digests differ.
+    #[test]
+    fn a_worker_mesh_of_another_plan_is_refused_and_baked_in_place() {
+        let tile = TileId { z: 14, x: 12918, y: 8134 };
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/benches/fixtures/singapore_z14.pbf")).expect("fixture");
+        let style_bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/liberty-style.json")).expect("style");
+        let style = crate::style_spec::parse_and_compile(&style_bytes).expect("compiles");
+        let sent = crate::render::bake_transfer::bake_mesh_bytes(bytes.clone(), tile, &style, 14, false).expect("bakes");
+        let mut edited = style.clone();
+        edited.layers.retain(|l| !matches!(l, style::StyleLayer::Line { .. }));
+        let subdivision = crate::render::subdivide::Subdivision::for_tile(tile);
+        let decoded = || crate::mvt::decode(bytes.clone()).expect("decodes");
+        let transfer = crate::render::bake_transfer::decode(&sent);
+        let (page, from_worker) = bake_tile_with_transfer(decoded(), &edited, 14, 1.0, false, subdivision, transfer.clone());
+        assert!(!from_worker, "an edited style's plan is not the worker's");
+        let mut in_place = bake_tile(decoded(), &edited, 14, 1.0, subdivision, false);
+        in_place.mesh.prepare_split(false);
+        assert_eq!(
+            crate::render::bake_transfer::encode(&page.mesh.to_transfer(&page.plan)),
+            crate::render::bake_transfer::encode(&in_place.mesh.to_transfer(&in_place.plan)),
+            "the page's mesh is the in-place mesh of the edited style"
+        );
+        let (_, from_worker) = bake_tile_with_transfer(decoded(), &style, 14, 1.0, false, subdivision, transfer);
+        assert!(from_worker, "the unedited style takes the worker's mesh");
+    }
+
     /// Label stability across the new-label budget, the font pre-warm and
     /// the shape-cache trim: once a camera stops, the labels placed are
     /// EXACTLY the labels the unbudgeted, synchronous pass places at once.
@@ -22122,6 +23309,25 @@ mod tests {
     #[test]
     fn a_stop_detail_callout_is_hidden_on_a_zoomed_out_fleet_view() {
         assert!(!symbol_visible_at_zoom(Some(14.0), 9.0), "a whole-metro-area zoom must not draw it");
+    }
+
+    /// `max_zoom` is Mapbox's `maxzoom`: drawn below it, hidden AT it and
+    /// above. A dot with `max_zoom: 11` and a pin with `min_zoom: 11` at
+    /// the same stop are never both drawn and never both missing.
+    #[test]
+    fn a_max_zoom_hides_the_symbol_from_that_zoom_up_and_hands_over_to_a_min_zoom() {
+        use crate::symbol_pass::symbol_visible_in_zoom_range as visible;
+        assert!(visible(None, Some(11.0), 10.99));
+        assert!(!visible(None, Some(11.0), 11.0));
+        assert!(!visible(None, Some(11.0), 16.0));
+        for zoom in [8.0, 10.5, 10.999, 11.0, 11.001, 14.0] {
+            let dot = visible(None, Some(11.0), zoom);
+            let pin = visible(Some(11.0), None, zoom);
+            assert!(dot != pin, "exactly one of dot and pin at z{zoom}");
+        }
+        assert!(visible(Some(9.0), Some(12.0), 10.0));
+        assert!(!visible(Some(9.0), Some(12.0), 8.0));
+        assert!(!visible(Some(9.0), Some(12.0), 12.0));
     }
 
     /// The box is built from `text_area_origin`'s output, so an anchored
@@ -22813,7 +24019,9 @@ mod tests {
     /// `TileSource` trait object.
     struct UnusedTileSource;
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl TileSource for UnusedTileSource {
         async fn fetch(&self, _tile: TileId) -> anyhow::Result<Option<Vec<u8>>> {
             Err(anyhow::anyhow!("test double: fetch should never be called by these tests"))
@@ -22826,7 +24034,9 @@ mod tests {
     /// effectively unclamped), which wouldn't exercise clamping below that.
     struct FixedMaxZoomTileSource(u8);
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl TileSource for FixedMaxZoomTileSource {
         async fn fetch(&self, _tile: TileId) -> anyhow::Result<Option<Vec<u8>>> {
             anyhow::bail!("FixedMaxZoomTileSource never actually fetches in these tests")
@@ -22945,7 +24155,7 @@ mod tests {
 
     fn noto_font_state() -> crate::capture::session::FontState {
         let mut state = None;
-        let fonts: Option<crate::capture::LabelFonts> = Some(crate::story::validate::shipped_label_fonts());
+        let fonts: Option<crate::capture::LabelFonts> = Some(crate::capture::shipped_label_fonts());
         crate::capture::session::fonts_for(&mut state, &fonts);
         state.expect("the shipped faces load")
     }
@@ -27004,10 +28214,56 @@ mod tests {
         MapView::new(0.0, 0.0, zoom, viewport_px.0, viewport_px.1, style::Style { layers: vec![], sprite: None, sky: Default::default() }, source, handle)
     }
 
+    /// `screen_point` puts a place where picking finds it: on the flat
+    /// frame, the pure globe and the z11-z12 blend, a pixel unprojected by
+    /// `pick_world_at` projects back to the same pixel. A place off the
+    /// viewport is `None`.
+    #[test]
+    fn screen_point_is_the_inverse_of_picking() {
+        fn world_to_lon_lat(x: f64, y: f64) -> (f64, f64) {
+            let size = f64::from(crate::render::WORLD_SIZE);
+            let lon = x / size * 360.0 - 180.0;
+            let lat = (std::f64::consts::PI * (1.0 - 2.0 * y / size)).sinh().atan().to_degrees();
+            (lon, lat)
+        }
+        let mut checked = 0;
+        for (zoom, globe) in [(14.0, false), (14.0, true), (11.5, true), (4.0, true)] {
+            let mut view = test_map_view_with_source(zoom, (800.0, 600.0), Arc::new(BuildingsFromZ14));
+            view.set_globe_enabled(globe);
+            for (x, y) in [(400.0_f32, 300.0_f32), (120.0, 80.0), (700.0, 520.0)] {
+                let Some(world) = view.pick_world_at(x, y) else { continue };
+                let (lon, lat) = world_to_lon_lat(world.x, world.y);
+                let (sx, sy) = view.screen_point(lon, lat).unwrap_or_else(|| panic!("z{zoom} globe {globe}: ({x}, {y}) picked, not on screen"));
+                assert!((sx - x).abs() < 0.5 && (sy - y).abs() < 0.5, "z{zoom} globe {globe}: ({x}, {y}) came back at ({sx}, {sy})");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 10, "only {checked} pixels hit the map: the test would pass for the wrong reason");
+        let view = test_map_view_with_source(14.0, (800.0, 600.0), Arc::new(BuildingsFromZ14));
+        assert_eq!(view.screen_point(90.0, 10.0), None, "a place far off the z14 viewport");
+
+        // Across the antimeridian, globe on: a camera at 179.99 E sees
+        // 179.99 W just right of the centre, at z12 (flat side of the band)
+        // and z11.5 (inside the blend).
+        for zoom in [12.5, 11.5] {
+            let mut view = test_map_view_with_source(zoom, (800.0, 600.0), Arc::new(BuildingsFromZ14));
+            view.set_globe_enabled(true);
+            view.set_camera(179.99, 0.0, zoom);
+            let (x, y) = view.screen_point(-179.99, 0.0).unwrap_or_else(|| panic!("z{zoom}: 179.99 W is on screen"));
+            assert!(x > 400.0 && x < 800.0 && (y - 300.0).abs() < 2.0, "z{zoom}: 179.99 W drawn at ({x}, {y})");
+            let world = view.pick_world_at(x, y).expect("the pixel is on the map");
+            let (lon, _) = world_to_lon_lat(world.x, world.y);
+            let off = (lon + 179.99).rem_euclid(360.0);
+            assert!(off.min(360.0 - off) < 1e-4, "z{zoom}: the pixel picks back {lon}");
+        }
+    }
+
     /// A source stating `building` from z14 (TileJSON `vector_layers`).
     struct BuildingsFromZ14;
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl TileSource for BuildingsFromZ14 {
         async fn fetch(&self, _tile: TileId) -> anyhow::Result<Option<Vec<u8>>> {
             Err(anyhow::anyhow!("test double"))
@@ -27316,6 +28572,80 @@ mod tests {
             sky: Default::default(),
         };
         MapView::new(0.0, 0.0, 0.0, 1024.0, 768.0, style, Arc::new(UnusedTileSource), handle)
+    }
+
+    /// The label warm bakes a resident tile's symbol plan for the bucket
+    /// ahead (`MapView::warm_label_plans`), and the crossing frame's
+    /// `symbol_plan_for` takes that very plan instead of baking again: the
+    /// plan a bake on that frame makes, by value.
+    #[test]
+    fn the_crossing_takes_the_symbol_plan_the_label_warm_baked() {
+        let mut view = test_view_with_zoom_dependent_symbol_style();
+        let cover_zoom = view.cover_tile_zoom_at(17.0);
+        let half = 1u32 << (cover_zoom - 1);
+        let tile = TileId { z: cover_zoom, x: half, y: half };
+        view.camera_control.camera_mut().zoom = 16.0;
+        seed_baked_tile(&mut view, tile, decoded_tile_with_point_in_layer("housenum_label"));
+        view.camera_control.camera_mut().zoom = 16.7;
+        let camera = *view.camera_control.camera();
+        let warm = view.warm_label_plans(&camera, 17);
+        let (_, warm_plan) = warm.iter().find(|(t, _)| *t == tile).expect("the resident tile is in the bucket ahead's cover");
+        assert_eq!(warm_plan.features.len(), 1, "baked at 17, past the layer's minzoom");
+        view.camera_control.camera_mut().zoom = 17.0;
+        let crossing = view.symbol_plan_for(tile).expect("a symbol plan");
+        assert!(Arc::ptr_eq(&crossing, warm_plan), "the crossing took the warm's plan");
+        let decoded = view.decoded_cache.peek(&tile).cloned().expect("decoded");
+        let fresh = view.bake_symbol_plan(tile, &decoded, 17, view.cover_tile_zoom());
+        assert_eq!(format!("{:?}", *crossing), format!("{fresh:?}"), "the plan a bake on the crossing frame makes");
+    }
+
+    /// Zooming out, the crossing into bucket `target` happens just below
+    /// `target + 1`: the warm takes the cover of that frame, not the four
+    /// times larger cover of a camera at `target`, and a plan baked ahead
+    /// is dropped once the warm ends.
+    #[test]
+    fn a_zoom_out_warms_the_cover_of_the_crossing_frame() {
+        let mut view = test_view_with_zoom_dependent_symbol_style();
+        view.camera_control.camera_mut().zoom = 13.3;
+        let camera = *view.camera_control.camera();
+        let cover = |view: &MapView, zoom: f64| -> HashSet<TileId> {
+            let at = Camera { zoom, ..camera };
+            crate::render::cover_plan::flat_cover(&at, view.cover_request_at(&at)).tiles.into_iter().collect()
+        };
+        let crossing = cover(&view, 12.99);
+        let floor = cover(&view, 12.0);
+        let inside = *crossing.iter().next().expect("a cover");
+        let outside = *floor.difference(&crossing).next().expect("the bucket floor's cover is larger");
+        view.camera_control.camera_mut().zoom = 12.0;
+        for tile in [inside, outside] {
+            seed_baked_tile(&mut view, tile, decoded_tile_with_point_in_layer("housenum_label"));
+        }
+        view.camera_control.camera_mut().zoom = 13.3;
+        let warmed: HashSet<TileId> = view.warm_label_plans(&camera, 12).into_iter().map(|(tile, _)| tile).collect();
+        assert!(warmed.contains(&inside), "the crossing frame's tile is warmed");
+        assert!(!warmed.contains(&outside), "a tile only a camera at 12.0 covers is not");
+        assert_eq!(crate::symbol_pass::label_warm_zoom(12, 13.3).floor(), 12.0);
+        assert_eq!(crate::symbol_pass::label_warm_zoom(15, 14.6), 15.0, "zooming in, the bucket itself");
+    }
+
+    /// A grabbed frame rasters every halo (no frame of a grab shows a
+    /// neighbouring halo width or none); a live one is rationed.
+    #[test]
+    fn a_grabbed_frame_has_no_halo_raster_allowance() {
+        assert_eq!(halo_raster_allowance(true), None);
+        assert_eq!(halo_raster_allowance(false), Some(crate::symbol_pass::HALO_RASTERS_PER_FRAME));
+    }
+
+    /// The label warm's wake comes just past the grace, by a timer (more
+    /// than a frame on), also when the grace is all but over; no warm, no
+    /// wake.
+    #[test]
+    fn the_label_warm_wake_is_a_timer_past_the_grace() {
+        assert_eq!(label_warm_wake_s(None), None);
+        let full = label_warm_wake_s(Some(crate::symbol_pass::LABEL_WARM_GRACE)).unwrap();
+        assert!(full > crate::symbol_pass::LABEL_WARM_GRACE.as_secs_f64());
+        let last = label_warm_wake_s(Some(Duration::ZERO)).unwrap();
+        assert!(last > 1.0 / 60.0, "a timer, not `request_animation_frame`: {last}");
     }
 
     #[test]
@@ -27971,7 +29301,7 @@ mod tests {
         let tile = crate::geo::TileId { z: 16, x: 1, y: 2 };
         view.mesh_cache.put(
             tile,
-            CachedMesh { mesh: crate::render::TileMesh::default(), ranges: Vec::new(), mask: Default::default(), extrusion: Default::default() },
+            CachedMesh { mesh: Default::default(), ranges: Vec::new(), mask: Default::default(), extrusion: Default::default(), split: None },
         );
         let epoch = view.style_epoch;
         let before = view.frame_extrusion_plan();
@@ -28002,10 +29332,11 @@ mod tests {
     #[test]
     fn a_buildings_only_mesh_draws_something_and_an_empty_one_does_not() {
         let empty = CachedMesh {
-            mesh: crate::render::TileMesh::default(),
+            mesh: Default::default(),
             ranges: Vec::new(),
             mask: Default::default(),
             extrusion: Default::default(),
+            split: None,
         };
         assert!(!empty.draws_anything());
         let grey = style::Rgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 };
@@ -28023,7 +29354,7 @@ mod tests {
             extrusion: Arc::new(crate::render::extrusion::tessellate_extrusions(&plan)),
             ..empty
         };
-        assert!(buildings_only.mesh.indices.is_empty());
+        assert!(buildings_only.mesh.is_empty());
         assert!(buildings_only.draws_anything());
     }
 
@@ -28066,13 +29397,14 @@ mod tests {
             ranges: m.ranges.clone(),
             mask: mask.unwrap_or_else(|| m.mask.clone()),
             extrusion: m.extrusion.clone(),
+            split: None,
         }
     }
 
     /// A `CachedTile` installed from `cached` the way `paint`'s upload loop
     /// installs one.
     fn cached_tile_from(ctx: &GpuContext, pipeline: &TilePipeline, cached: &CachedMesh) -> Arc<CachedTile> {
-        let buffers = pipeline.install_basemap_mesh_masked(ctx, &cached.mesh, &cached.ranges, &cached.mask);
+        let buffers = pipeline.install_basemap_kept_masked(ctx, &cached.mesh, &cached.ranges, &cached.mask);
         let (model_buffer, model_bind_group) =
             pipeline.create_model_bind_group(ctx, glam::Mat4::IDENTITY.to_cols_array_2d(), 0.0, 0.0, crate::render::GlobeParams::FLAT);
         Arc::new(CachedTile::new(
@@ -28597,7 +29929,7 @@ mod tests {
             "a fresh tessellation is already current -- it must not also be marked paint_dirty"
         );
         let color_before_rewrite =
-            view.mesh_cache.get(&tile).expect("mesh_cache must be seeded by the fresh tessellation above").mesh.vertices[0].color;
+            { let m = view.mesh_cache.get(&tile).expect("mesh_cache must be seeded by the fresh tessellation above"); m.mesh.to_tile_mesh(&m.ranges).vertices[0].color };
 
         // Second and third crossings: `mesh_cache` now holds this tile's
         // triangulation, and the geometry set is unchanged (same static
@@ -28620,7 +29952,7 @@ mod tests {
             "a paint-only rewrite must mark the tile paint_dirty so paint()'s mesh loop re-uploads its vertex buffer"
         );
         let color_after_rewrite =
-            view.mesh_cache.get(&tile).expect("mesh_cache entry must still exist after the rewrite").mesh.vertices[0].color;
+            { let m = view.mesh_cache.get(&tile).expect("mesh_cache entry must still exist after the rewrite"); m.mesh.to_tile_mesh(&m.ranges).vertices[0].color };
         assert_ne!(
             color_before_rewrite, color_after_rewrite,
             "the cached mesh's vertex color must actually be rewritten in place by the paint-only crossing"
@@ -28821,6 +30153,208 @@ mod tests {
             !view.gpu_meshes.borrow().contains(&tile),
             "a spliced tile's GPU mesh must be dropped so the upload loop rebuilds it at the new size"
         );
+    }
+
+    /// A splice finished on the pool (`finish_rebake`) brings its GPU split
+    /// with it, and its landing (`apply_finished_rebake`) keeps the tile's
+    /// old GPU buffers drawing until the upload loop replaces them
+    /// (`gpu_replace`) -- no stand-in or hole while the upload waits. A
+    /// paint rewrite finished on the pool brings its split too, for the
+    /// in-place write.
+    #[test]
+    fn a_splice_from_the_pool_keeps_the_old_gpu_tile_until_its_split_is_uploaded() {
+        let ctx = pollster::block_on(GpuContext::new_headless()).expect("headless device");
+        let pipeline = TilePipeline::new(&ctx, wgpu::TextureFormat::Rgba8Unorm);
+        let mut view = test_view_with_a_layer_that_ends_at_zoom_14();
+        let tile = TileId { z: 14, x: 1, y: 1 };
+        view.camera_control.camera_mut().zoom = 14.0;
+        seed_baked_tile(&mut view, tile, decoded_tile_with_polygons_in_layers(&["landcover", "building", "water"]));
+        view.plan_for(tile).expect("a plan must be baked");
+        let resident = cached_tile_from(&ctx, &pipeline, view.mesh_cache.get(&tile).expect("seeded"));
+        view.gpu_meshes.borrow_mut().put(tile, Arc::clone(&resident));
+
+        for (zoom, splice) in [(15.0, true), (16.0, false)] {
+            view.camera_control.camera_mut().zoom = zoom;
+            let bake_zoom = view.display_zoom();
+            let decoded = view.decoded_cache.get(&tile).cloned().expect("decoded");
+            let (_, old_plan, _) = view.cache.get(&tile).cloned().expect("plan");
+            let rebaked = rebake_tile(decoded, view.style.clone(), None, Arc::clone(&old_plan), false, bake_zoom, crate::render::subdivide::Subdivision::NONE, false);
+            assert_eq!(matches!(rebaked.mesh, RebakedMesh::Spliceable), splice, "z{zoom}: the crossing the fixture makes");
+            let mut job = RebakeFinish {
+                tile,
+                bake_zoom,
+                epoch: view.style_epoch,
+                old_plan,
+                plan: rebaked.plan,
+                mask: rebaked.mask,
+                plan_bytes: rebaked.weights.0,
+                splice,
+                masked: view.basemap_masked,
+                mesh: view.mesh_cache.remove(&tile).expect("resident triangulation"),
+                panic_for_test: false,
+            };
+            let bytes = finish_rebake(&mut job);
+            assert!(job.mesh.split.is_some(), "z{zoom}: the pool split the result");
+            assert!(view.apply_finished_rebake(job, bytes), "z{zoom}: landed");
+            let held = view.gpu_meshes.borrow_mut().get(&tile).cloned().expect("the GPU tile is still drawn");
+            assert!(Arc::ptr_eq(&held, &resident), "z{zoom}: the old buffers draw until the replacement");
+            assert_eq!(view.gpu_replace.contains(&tile), splice, "z{zoom}: a splice is replaced, a paint rewrite written");
+            assert_eq!(view.paint_dirty.contains(&tile), !splice, "z{zoom}: a paint rewrite is written in place");
+            assert!(view.mesh_cache.get(&tile).is_some_and(|m| m.split.is_some()), "z{zoom}: the split waits for the upload");
+            view.gpu_replace.clear();
+            view.paint_dirty.clear();
+        }
+    }
+
+    /// A paint rewrite that drops the tile's prepared split re-weighs the
+    /// entry (review finding: the split's bytes stayed in `mesh_cache`'s
+    /// accounting, so the cache evicted early).
+    #[test]
+    fn a_paint_rewrite_that_drops_a_prepared_split_re_weighs_the_entry() {
+        // `water`'s interpolated colour: 15 -> 16 is paint-only.
+        let mut view = test_view_for_a_zoom_sweep(14);
+        let tile = TileId { z: 14, x: 1, y: 1 };
+        view.camera_control.camera_mut().zoom = 14.0;
+        seed_baked_tile(&mut view, tile, decoded_tile_with_polygons_in_layers(&["landcover", "building", "water"]));
+        view.plan_for(tile).expect("a plan must be baked");
+        view.camera_control.camera_mut().zoom = 15.0;
+        view.plan_for(tile).expect("plan");
+        let_deferred_rebakes_land(&mut view);
+        // A split waiting for its upload, weighed in.
+        let masked = view.basemap_masked;
+        view.mesh_cache.get_mut(&tile).expect("resident").prepare_split(masked);
+        view.mesh_cache.reweigh(&tile);
+        let with_split = view.mesh_cache.entry_bytes(&tile).expect("held");
+        assert!(view.mesh_cache.peek(&tile).is_some_and(|m| m.split.is_some()), "precondition: the split is there");
+
+        view.camera_control.camera_mut().zoom = 16.0;
+        view.plan_for(tile).expect("plan");
+        let_deferred_rebakes_land(&mut view);
+        let entry = view.mesh_cache.peek(&tile).expect("still resident");
+        assert!(entry.split.is_none(), "the paint rewrite dropped the split");
+        assert_eq!(view.rebake_outcomes.paint_rewritten, 1, "precondition: the crossing rewrote paint");
+        let held = view.mesh_cache.entry_bytes(&tile).expect("held");
+        assert_eq!(held, weigh_mesh(entry), "accounted at what it holds now");
+        assert!(held < with_split, "the split's bytes left the accounting ({held} vs {with_split})");
+    }
+
+    /// A paint rewrite or splice that panics on the pool (review finding:
+    /// the job's mesh was dropped and the tile's in-flight mark never
+    /// cleared, so the tile never rebaked at that zoom again). The panic is
+    /// caught, the mark cleared, and the next frame queues a rebake that
+    /// re-tessellates the tile.
+    #[test]
+    fn a_rebake_finish_that_panics_on_the_pool_lets_the_tile_rebake_again() {
+        let mut view = test_view_with_a_layer_that_ends_at_zoom_14();
+        let tile = TileId { z: 14, x: 1, y: 1 };
+        view.camera_control.camera_mut().zoom = 14.0;
+        seed_baked_tile(&mut view, tile, decoded_tile_with_polygons_in_layers(&["landcover", "building", "water"]));
+        view.plan_for(tile).expect("a plan must be baked");
+        assert!(view.mesh_cache.contains(&tile), "precondition: a resident triangulation");
+
+        view.camera_control.camera_mut().zoom = 15.0;
+        let bake_zoom = view.display_zoom();
+        let decoded = view.decoded_cache.get(&tile).cloned().expect("decoded");
+        let (_, old_plan, _) = view.cache.get(&tile).cloned().expect("plan");
+        let rebaked = rebake_tile(decoded, view.style.clone(), None, Arc::clone(&old_plan), false, bake_zoom, crate::render::subdivide::Subdivision::NONE, false);
+        assert!(matches!(rebaked.mesh, RebakedMesh::Spliceable), "precondition: the crossing splices");
+        // As `install_rebaked_tile` queues it: the mesh moved into the job,
+        // the tile marked in flight.
+        view.rebakes_in_flight.insert(tile, bake_zoom);
+        view.finish_panic_for_test = true;
+        let job = RebakeFinish {
+            tile,
+            bake_zoom,
+            epoch: view.style_epoch,
+            old_plan,
+            plan: rebaked.plan,
+            mask: rebaked.mask,
+            plan_bytes: rebaked.weights.0,
+            splice: true,
+            masked: view.basemap_masked,
+            mesh: view.mesh_cache.remove(&tile).expect("resident triangulation"),
+            panic_for_test: view.finish_panic_for_test,
+        };
+        assert!(run_finish_rebake(job).is_none(), "the panic is caught");
+        view.abandon_finished_rebake(tile, bake_zoom);
+        assert!(!view.rebakes_in_flight.contains_key(&tile), "the in-flight mark is cleared");
+
+        view.finish_panic_for_test = false;
+        view.plan_for(tile).expect("the tile still has its stale plan to draw");
+        assert_eq!(view.rebake_queue, vec![(tile, bake_zoom)], "the next frame queues the rebake again");
+        assert_eq!(let_deferred_rebakes_land(&mut view), 1);
+        assert!(view.mesh_cache.contains(&tile), "and it re-tessellates the lost triangulation");
+        let (baked_zoom, _, _) = view.cache.get(&tile).expect("plan");
+        assert_eq!(*baked_zoom, bake_zoom, "at the new zoom");
+    }
+
+    /// Review round 2, finding 3: a rebake that panics EVERY time. The
+    /// finish panics (the test hook), the re-tessellating rebake that
+    /// follows panics on the pool too (it lands as `None`, the pool's
+    /// `JoinError`), and before the backoff every frame queued it again:
+    /// a tessellation, a panic and a repaint per frame, for good. After two
+    /// failures the (tile, zoom) is parked: no more dispatches, and the
+    /// tile keeps drawing its stale plan. A new style clears the parking.
+    #[test]
+    fn a_rebake_that_panics_every_time_is_parked_after_two_failures() {
+        let mut view = test_view_with_a_layer_that_ends_at_zoom_14();
+        let tile = TileId { z: 14, x: 1, y: 1 };
+        view.camera_control.camera_mut().zoom = 14.0;
+        seed_baked_tile(&mut view, tile, decoded_tile_with_polygons_in_layers(&["landcover", "building", "water"]));
+        view.plan_for(tile).expect("a plan must be baked");
+        view.camera_control.camera_mut().zoom = 15.0;
+        let bake_zoom = view.display_zoom();
+
+        // Failure 1: the finish panics on the pool.
+        let decoded = view.decoded_cache.get(&tile).cloned().expect("decoded");
+        let (_, old_plan, _) = view.cache.get(&tile).cloned().expect("plan");
+        let rebaked = rebake_tile(decoded, view.style.clone(), None, Arc::clone(&old_plan), false, bake_zoom, crate::render::subdivide::Subdivision::NONE, false);
+        view.rebakes_in_flight.insert(tile, bake_zoom);
+        let job = RebakeFinish {
+            tile,
+            bake_zoom,
+            epoch: view.style_epoch,
+            old_plan,
+            plan: rebaked.plan,
+            mask: rebaked.mask,
+            plan_bytes: rebaked.weights.0,
+            splice: true,
+            masked: view.basemap_masked,
+            mesh: view.mesh_cache.remove(&tile).expect("resident triangulation"),
+            panic_for_test: true,
+        };
+        assert!(run_finish_rebake(job).is_none());
+        view.abandon_finished_rebake(tile, bake_zoom);
+        assert!(!view.rebake_parked(tile, bake_zoom), "one failure: retried");
+
+        // Frames: each queued rebake panics on the pool.
+        let mut dispatched = 0;
+        for _ in 0..20 {
+            assert!(view.plan_for(tile).is_some(), "the tile keeps its stale plan to draw");
+            for (t, z) in std::mem::take(&mut view.rebake_queue) {
+                dispatched += 1;
+                view.apply_rebake_outcome(t, z, None, view.style_epoch);
+            }
+        }
+        assert_eq!(dispatched, 1, "one retry, then parked: not one per frame");
+        assert!(view.rebake_parked(tile, bake_zoom));
+        assert!(!view.rebakes_in_flight.contains_key(&tile));
+        let (stale_zoom, _, _) = view.cache.get(&tile).expect("the stale plan stays");
+        assert_eq!(*stale_zoom, 14, "drawn at its last good bracket");
+
+        // Another zoom is another pair: not parked.
+        assert!(!view.rebake_parked(tile, bake_zoom + 1));
+        // New data for the tile, or a new style, lifts the parking.
+        view.forget_rebake_failures(TileId { z: 14, x: 2, y: 1 });
+        assert!(view.rebake_parked(tile, bake_zoom), "another tile's data: still parked");
+        view.forget_rebake_failures(tile);
+        assert!(!view.rebake_parked(tile, bake_zoom));
+        view.note_rebake_failure(tile, bake_zoom);
+        view.note_rebake_failure(tile, bake_zoom);
+        assert!(view.rebake_parked(tile, bake_zoom));
+        let style = (*view.style).clone();
+        view.set_style(style);
+        assert!(!view.rebake_parked(tile, bake_zoom), "a new style clears it");
     }
 
     /// A style shaped like the one the hitch was measured against, with one
@@ -29494,7 +31028,7 @@ mod tests {
         view.plan_for(tile).expect("a plan must be baked");
         let plan_at_14 = view.cache.get(&tile).expect("cached at 14").1.clone();
         let ops_at_14 = plan_at_14.ops.len();
-        let vertices_at_14 = view.mesh_cache.get(&tile).expect("delivered with a mesh").mesh.vertices.len();
+        let vertices_at_14 = view.mesh_cache.get(&tile).expect("delivered with a mesh").mesh.vertex_count();
         assert!(ops_at_14 > 0 && vertices_at_14 > 0, "precondition: the tile draws something at 14");
 
         view.camera_control.camera_mut().zoom = 15.0;
@@ -29512,7 +31046,7 @@ mod tests {
         assert_eq!(plan.ops.len(), ops_at_14, "the crossing frame draws the stale plan, not an empty one");
         let cached = view.mesh_cache.get(&tile).expect("the stale triangulation must NOT be evicted");
         assert_eq!(
-            cached.mesh.vertices.len(),
+            cached.mesh.vertex_count(),
             vertices_at_14,
             "paint()'s upload loop reads this; dropping it mid-crossing would blank the tile"
         );
@@ -30321,7 +31855,7 @@ mod tests {
         let tile_units_per_px = crate::symbol_line::tile_units_per_px(bake_zoom, tile.z);
         let baked = bake_tile(decoded_tile_with_polygon_in_layer("water"), &style, bake_zoom, tile_units_per_px, crate::render::subdivide::Subdivision::NONE, false);
         assert!(
-            !baked.mesh.mesh.vertices.is_empty(),
+            baked.mesh.mesh.vertex_count() != 0,
             "the fixture must actually tessellate to something, or the counter assertions below are vacuous"
         );
 
@@ -30416,7 +31950,7 @@ mod tests {
             let tile_units_per_px = crate::symbol_line::tile_units_per_px(bake_zoom, tile.z);
             let baked = bake_tile(decoded_tile_with_polygon_in_layer("water"), &style, bake_zoom, tile_units_per_px, crate::render::subdivide::Subdivision::NONE, false);
             assert!(
-                !baked.mesh.mesh.vertices.is_empty(),
+                baked.mesh.mesh.vertex_count() != 0,
                 "the fixture must actually tessellate, or the mesh_cache assertions below are vacuous"
             );
             view.install_baked_tile(tile, baked, request);
@@ -30508,7 +32042,7 @@ mod tests {
             let tile_units_per_px = crate::symbol_line::tile_units_per_px(bake_zoom, tile.z);
             let baked = bake_tile(decoded_tile_with_polygon_in_layer("water"), &style, bake_zoom, tile_units_per_px, crate::render::subdivide::Subdivision::NONE, false);
             assert!(
-                !baked.mesh.mesh.vertices.is_empty(),
+                baked.mesh.mesh.vertex_count() != 0,
                 "the fixture must actually tessellate, or every assertion below is vacuous"
             );
             view.install_baked_tile(tile, baked, TileRequest::Prefetch);
@@ -31197,7 +32731,7 @@ mod tests {
                 symbol_text.push((text, symbol.text_clip));
             }
             if let Some(run) = symbol.glyphs {
-                assert_eq!(run.text, LINE_LABEL_TEXT, "the quads must spell the label");
+                assert_eq!(&*run.text, LINE_LABEL_TEXT, "the quads must spell the label");
                 glyph_instances.extend(run.quads);
             }
         }
@@ -32423,7 +33957,7 @@ mod tests {
         let line_placed = one_symbol_candidate(&diagonal_line_symbol_feature());
         assert!(line_placed.text.is_none(), "a line-placed label must not also emit a TextArea");
         let quads = line_placed.glyphs.as_ref().expect("a line-placed label must emit glyph quads");
-        assert_eq!(quads.text, LINE_LABEL_TEXT);
+        assert_eq!(&*quads.text, LINE_LABEL_TEXT);
         assert_eq!(quads.quads.len(), LINE_LABEL_TEXT.chars().count(), "one quad per inked glyph");
 
         // `line: None` is the ONLY difference, and it is the whole gate --
@@ -32851,7 +34385,7 @@ mod tests {
             _ => panic!("expected a candidate"),
         };
         let run = candidate.glyphs.expect("the label is still PLACED without an atlas");
-        assert_eq!(run.text, LINE_LABEL_TEXT, "and still reported, so `texts` is unchanged");
+        assert_eq!(&*run.text, LINE_LABEL_TEXT, "and still reported, so `texts` is unchanged");
         assert!(run.quads.is_empty(), "but nothing is rastered and nothing is drawn");
         assert!(candidate.text.is_none(), "and it must NOT fall back to a horizontal TextArea");
         // And it reserves the SAME SPACE. This is why
@@ -32868,7 +34402,7 @@ mod tests {
 
         // The refusal test runs either way -- it is geometry, not pixels.
         let _refused_lock = crate::symbol_pass::LINE_LABELS_REFUSED_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = crate::symbol_pass::line_labels_refused();
+        let before = crate::symbol_pass::line_labels_refused_on_this_thread();
         let stub = std::sync::Arc::new(geo_types::LineString::from(vec![(2028, 2028), (2068, 2068)]));
         let outcome = crate::symbol_pass::basemap_candidate(
             &frame,
@@ -32888,7 +34422,7 @@ mod tests {
             "a run that does not fit is refused with no atlas too, and a refused run \
              reserves nothing -- see `a_refused_line_label_reserves_no_collision_slot`"
         );
-        assert_eq!(crate::symbol_pass::line_labels_refused(), before + 1);
+        assert_eq!(crate::symbol_pass::line_labels_refused_on_this_thread(), before + 1);
     }
 
     // ---------------------------------------------------------------------
@@ -33161,7 +34695,7 @@ mod tests {
             ..diagonal_line_symbol_feature()
         };
         let _refused_lock = crate::symbol_pass::LINE_LABELS_REFUSED_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = crate::symbol_pass::line_labels_refused();
+        let before = crate::symbol_pass::line_labels_refused_on_this_thread();
         assert!(
             matches!(one_symbol_outcome(&feature), crate::symbol_pass::SymbolOutcome::Skipped),
             "a run that does not fit must not be drawn at all, must NOT fall back to a \
@@ -33169,7 +34703,7 @@ mod tests {
              do not exist"
         );
         assert_eq!(
-            crate::symbol_pass::line_labels_refused(),
+            crate::symbol_pass::line_labels_refused_on_this_thread(),
             before + 1,
             "the refusal must be counted, or 'the street names stopped appearing' is unanswerable"
         );
@@ -33321,6 +34855,7 @@ mod tests {
                     0.0,
                 )),
                 icons: Vec::new(),
+                fade_tag: None,
                 text_clip_behind_icons: true,
                 placement: PlacementCandidate {
                     layer_index: self.layer_index,
@@ -33379,7 +34914,7 @@ mod tests {
         let placed = place_visible_symbols(candidates, &mut index);
         let text: Vec<_> = placed.iter().filter_map(|s| s.text.as_ref()).collect();
         assert_eq!(text.len(), 1, "exactly one of the two overlapping labels may be placed");
-        assert_eq!(text[0].0 .0, "Malaysia", "and it must be the one from the later style layer");
+        assert_eq!(&*text[0].0 .0, "Malaysia", "and it must be the one from the later style layer");
         assert!(placed.iter().all(|s| s.icons.is_empty()), "neither label had an icon");
     }
 
@@ -33428,6 +34963,7 @@ mod tests {
                     0.0,
                 )),
                 icons: vec![icon],
+                fade_tag: None,
                 text_clip_behind_icons: true,
                 placement: PlacementCandidate {
                     layer_index,
@@ -33494,6 +35030,7 @@ mod tests {
                 0.0,
             )),
             icons: Vec::new(),
+            fade_tag: None,
             text_clip_behind_icons: true,
             placement: PlacementCandidate {
                 layer_index,
@@ -33507,7 +35044,7 @@ mod tests {
     }
 
     fn placed_texts(placed: &[crate::symbol_pass::DrawnSymbol]) -> Vec<&str> {
-        placed.iter().filter_map(|s| s.text.as_ref()).map(|(key, ..)| key.0.as_str()).collect()
+        placed.iter().filter_map(|s| s.text.as_ref()).map(|(key, ..)| &*key.0).collect()
     }
 
     fn place_labels(candidates: Vec<SymbolCandidate>) -> Vec<crate::symbol_pass::DrawnSymbol> {
@@ -34346,6 +35883,7 @@ mod tests {
             text: None,
             text_box: None,
             text_clip: None,
+            fade_tag: None,
             text_clip_behind_icons: true,
         }
     }
@@ -34411,7 +35949,7 @@ mod tests {
             icons: Vec::new(),
             icon_box: Some(icon),
             text: Some((
-                ("x".to_string(), 12, None, crate::overlay::paint::TextJustify::Center, chrome_text_face(), crate::font_fallback::TextStyle::default()),
+                ("x".into(), 12, None, crate::overlay::paint::TextJustify::Center, chrome_text_face(), crate::font_fallback::TextStyle::default()),
                 text.left,
                 text.top,
                 style::Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
@@ -34421,6 +35959,7 @@ mod tests {
             )),
             text_box: Some(text),
             text_clip: None,
+            fade_tag: None,
             text_clip_behind_icons,
         }
     }
@@ -34554,11 +36093,47 @@ mod tests {
                 text: None,
                 text_box: None,
                 text_clip: None,
+                fade_tag: None,
                 text_clip_behind_icons: true,
             },
         ];
         clip_labels_behind_later_icons(&mut symbols);
         assert_eq!(clip_of(&symbols, 0), symbols[0].text_box.expect("has a box"));
+    }
+
+    /// A fleet's worth of overlapping numbered pins: the grid path gives
+    /// every label the clip the full scan gives it.
+    #[test]
+    fn the_grid_clip_matches_the_scan_for_thousands_of_overlapping_pins() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let symbols: Vec<DrawnSymbol> = (0..3000)
+            .map(|i| {
+                let (x, y) = (rnd() * 600.0 - 50.0, rnd() * 400.0 - 50.0);
+                let (w, h) = (10.0 + rnd() * 30.0, 10.0 + rnd() * 30.0);
+                labelled_with_clip_behind_icons(
+                    i as f32,
+                    CollisionBox::from_origin_size(x, y, w, h),
+                    CollisionBox::from_origin_size(x + 2.0, y + 2.0, w * 0.6, h * 0.4),
+                    i % 11 != 0,
+                )
+            })
+            .collect();
+        let mut grid = symbols;
+        let mut scan: Vec<DrawnSymbol> = grid
+            .iter()
+            .map(|d| labelled_with_clip_behind_icons(d.order.1, d.icon_box.unwrap(), d.text_box.unwrap(), d.text_clip_behind_icons))
+            .collect();
+        clip_labels_behind_later_icons(&mut grid);
+        crate::symbol_pass::clip_labels_behind_later_icons_scan(&mut scan);
+        for i in 0..grid.len() {
+            assert_eq!(grid[i].text_clip, scan[i].text_clip, "symbol {i}");
+        }
     }
 
     /// Trimming picks the edge that keeps the MOST text. Any other edge
@@ -34902,6 +36477,29 @@ mod tests {
         );
     }
 
+    /// A dot that hands over to a pin at the same place (`max-zoom` on the
+    /// dot, `min-zoom` on the pin): a click answers the symbol that is
+    /// drawn, never the hidden one above it.
+    #[test]
+    fn feature_at_skips_a_symbol_outside_its_zoom_range() {
+        let mut view = test_map_view_over_singapore();
+        // The view is at z16: the pin draws from 15, the dot only below 15.
+        // Each has a transparent dot so the fixture has drawable geometry;
+        // a dot nobody sees still leaves the point symbol-only.
+        let json = r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","id":"pin","geometry":{"type":"Point","coordinates":[103.855,1.295]},
+             "properties":{"icon-image":"pin","circle-radius":4,"circle-color":"rgba(0,0,0,0)","min-zoom":15}},
+            {"type":"Feature","id":"dot","geometry":{"type":"Point","coordinates":[103.855,1.295]},
+             "properties":{"icon-image":"dot","circle-radius":4,"circle-color":"rgba(0,0,0,0)","max-zoom":15}}]}"#;
+        view.overlay_store.replace(json, view.display_zoom()).unwrap();
+        install_current_plan(&mut view, 1);
+        let hit = view.feature_at(512.0, 384.0).expect("the pin is drawn there");
+        assert_eq!(hit.id, Some(crate::overlay::FeatureId::String("pin".into())));
+        view.camera_control.camera_mut().zoom = 14.0;
+        let hit = view.feature_at(512.0, 384.0).expect("the dot is drawn there");
+        assert_eq!(hit.id, Some(crate::overlay::FeatureId::String("dot".into())));
+    }
+
     /// A `MapView` over `MERIDIAN_ROUTE_JSON`, at `pitch` radians, with the
     /// fixture's mesh installed so `feature_at` has a drawn generation to
     /// answer from.
@@ -35089,10 +36687,11 @@ mod tests {
         view.mesh_cache.put(
             tile,
             CachedMesh {
-                mesh: crate::render::TileMesh { vertices: Vec::new(), indices: Vec::new() },
+                mesh: Default::default(),
                 ranges: Vec::new(),
                 mask: Default::default(),
                 extrusion: Default::default(),
+                split: None,
             },
         );
 
@@ -35939,7 +37538,7 @@ mod tests {
     #[test]
     #[ignore]
     fn paint_update_versus_a_full_push_on_the_simulation_dataset() {
-        use std::time::Instant;
+        use crate::exec::Instant;
 
         // The file declares no `id`s, and an update names features by id --
         // so give each one its array index, which is what a caller with a
@@ -36615,7 +38214,9 @@ mod absent_tile_tests {
     /// to construct a `MapView`.
     struct UnusedTileSource;
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl TileSource for UnusedTileSource {
         async fn fetch(&self, _tile: TileId) -> anyhow::Result<Option<Vec<u8>>> {
             anyhow::bail!("UnusedTileSource never actually fetches")
@@ -36690,7 +38291,7 @@ mod absent_tile_tests {
         let bake_zoom = view.bake_zoom(tile);
         let units = crate::symbol_line::tile_units_per_px(bake_zoom, tile.z);
         view.pending.insert(tile);
-        let outcome = handle.block_on(fetch_and_bake(source, tile, style, bake_zoom, units, false));
+        let outcome = handle.block_on(fetch_and_bake(source, (0, 0), tile, style, None, bake_zoom, units, false));
         view.apply_tile_outcome(tile, outcome, TileRequest::Visible, view.style_epoch);
     }
 
@@ -36909,7 +38510,9 @@ mod cache_budget_tests {
     /// bounds and to install baked tiles by hand, and never let it fetch.
     struct UnusedTileSource;
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl TileSource for UnusedTileSource {
         async fn fetch(&self, _tile: TileId) -> anyhow::Result<Option<Vec<u8>>> {
             anyhow::bail!("UnusedTileSource never actually fetches")
@@ -36955,7 +38558,7 @@ mod cache_budget_tests {
             tile_match,
             plan: Arc::new(PaintPlan { ops: Vec::new() }),
             symbol_plan: Arc::new(style::SymbolPlan { features: Vec::new() }),
-            mesh: CachedMesh { mesh: crate::render::TileMesh::default(), ranges: Vec::new(), mask: Default::default(), extrusion: Default::default() },
+            mesh: CachedMesh { mesh: Default::default(), ranges: Vec::new(), mask: Default::default(), extrusion: Default::default(), split: None },
             weights,
         }
     }
@@ -37117,7 +38720,7 @@ mod cache_budget_tests {
             crate::render::mesh::COORD_SCALE,
             crate::render::subdivide::Subdivision::NONE,
         );
-        let cached_mesh = CachedMesh { mesh, ranges, mask: Default::default(), extrusion: Default::default() };
+        let cached_mesh = CachedMesh { mesh: crate::render::kept::KeptMesh::pack(mesh, &ranges, &plan), ranges, mask: Default::default(), extrusion: Default::default(), split: None };
 
         assert_eq!(weigh_decoded(&decoded), decoded.footprint_bytes());
         assert_eq!(weigh_match(&tile_match), tile_match.footprint_bytes());
@@ -37147,7 +38750,7 @@ mod cache_budget_tests {
             crate::render::mesh::COORD_SCALE,
             crate::render::subdivide::Subdivision::NONE,
         );
-        let mesh = CachedMesh { mesh, ranges, mask: Default::default(), extrusion: Default::default() };
+        let mesh = CachedMesh { mesh: crate::render::kept::KeptMesh::pack(mesh, &ranges, &plan), ranges, mask: Default::default(), extrusion: Default::default(), split: None };
         let weights = BakedWeights {
             decoded: weigh_decoded(&decoded),
             tile_match: weigh_match(&tile_match),
@@ -37314,7 +38917,7 @@ mod cache_budget_tests {
             let plan = Arc::new(style::resolve_plan(&offshore, &style, &tile_match, 14));
             let symbol_plan = Arc::new(style::match_tile_symbols(&offshore, &style, 14, 1.0));
             let mesh =
-                CachedMesh { mesh: crate::render::TileMesh::default(), ranges: Vec::new(), mask: Default::default(), extrusion: Default::default() };
+                CachedMesh { mesh: Default::default(), ranges: Vec::new(), mask: Default::default(), extrusion: Default::default(), split: None };
             let weights = BakedWeights {
                 decoded: weigh_decoded(&offshore),
                 tile_match: weigh_match(&tile_match),
@@ -37455,7 +39058,9 @@ mod raster_tests {
     /// several existing tests read exactly that.
     struct CreditedTileSource(u8, &'static str);
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl TileSource for CreditedTileSource {
         async fn fetch(&self, _tile: TileId) -> anyhow::Result<Option<Vec<u8>>> {
             anyhow::bail!("CreditedTileSource never actually fetches in these tests")
@@ -38866,7 +40471,7 @@ mod headless_input_tests {
             let source: Arc<dyn crate::render::altitude::KeyframeSource> = Arc::new(LeoRing);
             v.set_altitude_points("sats", AltitudePositions::Keyframed { frame: crate::render::altitude::RefFrame::Inertial, source }, Default::default(), cx);
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = crate::exec::Instant::now() + std::time::Duration::from_secs(10);
         let redraw = loop {
             LAST_ALTITUDE_REDRAW.with(|c| c.set(None));
             settle(cx);
@@ -38875,7 +40480,7 @@ mod headless_input_tests {
                 break redraw;
             }
             assert_eq!(redraw, altitude::AltitudeRedraw::NextFrame, "a hold asks for every frame");
-            assert!(std::time::Instant::now() < deadline, "the keyframe worker never answered");
+            assert!(crate::exec::Instant::now() < deadline, "the keyframe worker never answered");
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
         match redraw {

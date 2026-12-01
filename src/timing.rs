@@ -64,6 +64,14 @@
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct Instant(Inner);
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// `window().performance()`, or `None` where there is no window (a
+    /// worker), in which case [`Instant::now`] reads 0.0 as it always has.
+    static PERFORMANCE: Option<web_sys::Performance> =
+        web_sys::window().and_then(|window| window.performance());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 type Inner = std::time::Instant;
 
@@ -101,11 +109,10 @@ impl Instant {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self(
-                web_sys::window()
-                    .and_then(|window| window.performance())
-                    .map_or(0.0, |performance| performance.now()),
-            )
+            // The `Performance` handle is looked up once per thread and
+            // kept: `window()` and `performance()` are two crossings of the
+            // wasm boundary, plus two handle drops, on every read otherwise.
+            Self(PERFORMANCE.with(|performance| performance.as_ref().map_or(0.0, web_sys::Performance::now)))
         }
     }
 

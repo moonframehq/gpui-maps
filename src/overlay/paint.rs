@@ -310,6 +310,17 @@ pub struct FeaturePaint {
     /// for. Evaluated against the live camera zoom in the paint loop, not
     /// at push time, so panning or zooming needs no re-push to take effect.
     pub min_zoom: Option<f32>,
+    /// `maxzoom`, per feature: from this camera zoom up the symbol is
+    /// skipped, exactly as below `min_zoom`. With `min_zoom` on a second
+    /// feature at the same place it swaps one symbol for another by zoom --
+    /// a fleet's small route-coloured dots zoomed out, its numbered stop
+    /// pins zoomed in -- with no re-push. `None` draws at every zoom.
+    ///
+    /// Like `min_zoom` it gates the icon and the label only: a point's
+    /// `circle_radius` dot is mesh geometry and draws at every zoom, so a
+    /// dot meant to hand over is an `icon_image` with `circle_radius: 0`.
+    /// A hidden symbol is not hit by `MapView::feature_at` either.
+    pub max_zoom: Option<f32>,
     pub text_color: Rgba,
     pub text_size: f32,
     pub text_halo_color: Rgba,
@@ -376,6 +387,7 @@ impl Default for FeaturePaint {
             text_justify: TextJustify::Center,
             text_clip_behind_icons: true,
             min_zoom: None,
+            max_zoom: None,
             text_color: named(DEFAULT_TEXT),
             text_size: 12.0,
             text_halo_color: named(DEFAULT_HALO),
@@ -448,6 +460,7 @@ impl FeaturePaint {
             bool_property(properties, "text-clip-behind-icons")?,
         );
         set(&mut paint.min_zoom, positive_number(properties, "min-zoom")?.map(Some));
+        set(&mut paint.max_zoom, positive_number(properties, "max-zoom")?.map(Some));
         set(&mut paint.text_color, color(properties, "text-color")?);
         set(&mut paint.text_size, positive_number(properties, "text-size")?);
         set(&mut paint.text_halo_color, color(properties, "text-halo-color")?);
@@ -871,6 +884,16 @@ mod tests {
 
     pub(super) fn properties(json: &str) -> serde_json::Map<String, serde_json::Value> {
         serde_json::from_str(json).unwrap()
+    }
+
+    /// `max-zoom` reads like `min-zoom`: a positive number, absent by
+    /// default, anything else refused.
+    #[test]
+    fn max_zoom_is_read_like_min_zoom() {
+        let paint = FeaturePaint::from_properties(&properties(r#"{"min-zoom": 11, "max-zoom": 14.5}"#)).unwrap();
+        assert_eq!((paint.min_zoom, paint.max_zoom), (Some(11.0), Some(14.5)));
+        assert_eq!(FeaturePaint::from_properties(&properties("{}")).unwrap().max_zoom, None);
+        assert!(FeaturePaint::from_properties(&properties(r#"{"max-zoom": "high"}"#)).is_err());
     }
 
     /// THE invariant. `Default` and an empty property map are two doors

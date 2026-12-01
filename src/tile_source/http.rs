@@ -32,12 +32,14 @@ fn client_with_timeouts(connect: std::time::Duration, read_idle: std::time::Dura
     // `build` fails only if the TLS backend cannot initialise, which
     // `Client::new()` would panic on anyway; fall back to it so the
     // failure (if any) is the one it always was.
-    reqwest::Client::builder()
-        .user_agent(TILE_USER_AGENT)
-        .connect_timeout(connect)
-        .read_timeout(read_idle)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    let builder = reqwest::Client::builder().user_agent(TILE_USER_AGENT);
+    // The browser's fetch has no connect or idle timeout to set; the page's
+    // own network stack applies its limits.
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder.connect_timeout(connect).read_timeout(read_idle);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (connect, read_idle);
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 pub struct HttpTileSource {
@@ -144,7 +146,7 @@ impl HttpTileSource {
         let url = self.url_for(tile);
         let key = DiskCacheStore::key_for(&url);
         let held = store.read(&key).await;
-        let now = std::time::SystemTime::now();
+        let now = crate::exec::SystemTime::now();
         if let Some(entry) = &held {
             if entry.is_fresh(now) {
                 return Ok(Some(entry.body.clone()));
@@ -165,7 +167,7 @@ impl HttpTileSource {
             Err(e) => return stale.map(Some).ok_or_else(|| redacted(e)),
         };
         let status = response.status();
-        let policy = Policy::from_headers(response.headers(), std::time::SystemTime::now());
+        let policy = Policy::from_headers(response.headers(), crate::exec::SystemTime::now());
         if status == reqwest::StatusCode::NOT_MODIFIED {
             // Only ever an answer to our own validators.
             let Some(entry) = held else { anyhow::bail!("a 304 for a tile this cache does not hold") };
@@ -192,7 +194,9 @@ impl HttpTileSource {
     }
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl TileSource for HttpTileSource {
     /// `404 Not Found` is absence, not failure.
     ///
@@ -264,7 +268,7 @@ mod tests {
             .await;
         let source = HttpTileSource::new(format!("{}/{{z}}/{{x}}/{{y}}.mvt", server.uri()), 20, "")
             .with_read_idle_timeout(std::time::Duration::from_millis(200));
-        let started = std::time::Instant::now();
+        let started = crate::exec::Instant::now();
         let result = source.fetch(TileId { z: 3, x: 1, y: 2 }).await;
         assert!(result.is_err(), "{result:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());

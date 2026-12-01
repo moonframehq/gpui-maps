@@ -1196,7 +1196,7 @@ struct Labels {
     /// Kept alive alongside `viewport`/`atlas`, which both borrowed it at
     /// construction -- `map_view.rs`'s `GpuState` keeps the same four
     /// glyphon values together for the same reason.
-    _cache: glyphon::Cache,
+    cache: glyphon::Cache,
     viewport: glyphon::Viewport,
     atlas: glyphon::TextAtlas,
     text_renderer: glyphon::TextRenderer,
@@ -1254,7 +1254,7 @@ impl Labels {
         Labels {
             font_system,
             swash_cache,
-            _cache: cache,
+            cache,
             viewport,
             atlas,
             text_renderer,
@@ -1613,6 +1613,8 @@ impl Renderer {
             mut glyph_instances,
             symbols_placed: _,
             overlay_sort_keys: _,
+            icon_fade_tags: _,
+            text_fade_tags: _,
         } = crate::render::label_plan::label_draw_plan(candidates, bypassed, &mut self.labels.collision);
         self.icon_instances_drawn = icon_instances.len();
 
@@ -1766,22 +1768,36 @@ impl Renderer {
         let text_prepared = if symbol_text.is_empty() {
             false
         } else {
-            let text_areas = crate::symbol_pass::text_areas(
-                &symbol_text,
-                &self.labels.shape_cache,
-                physical_width,
-                physical_height,
-            );
-            match self.labels.text_renderer.prepare(
+            match crate::symbol_pass::prepare_label_text(
+                &mut self.labels.text_renderer,
                 &self.ctx.device,
                 &self.ctx.queue,
                 &mut self.labels.font_system,
                 &mut self.labels.atlas,
                 &self.labels.viewport,
-                text_areas,
                 &mut self.labels.swash_cache,
+                &symbol_text,
+                &self.labels.shape_cache,
+                physical_width,
+                physical_height,
+                &|| {
+                    glyphon::TextAtlas::with_color_mode(
+                        &self.ctx.device,
+                        &self.ctx.queue,
+                        &self.labels.cache,
+                        self.render_format,
+                        glyphon::ColorMode::Web,
+                    )
+                },
+                None,
+                Some(crate::symbol_pass::HALO_RASTERS_PER_FRAME),
             ) {
-                Ok(()) => {
+                Ok(_) => {
+                    // A halo the raster allowance put off: draw another
+                    // frame until it is rastered.
+                    if crate::symbol_pass::halo_rasters_deferred(&self.labels.shape_cache) > 0 {
+                        self.label_fade_wants_redraw = true;
+                    }
                     // What this frame's `text_glyph_budget.admit` let through
                     // really did land in the atlas -- `[FROM NATIVE]`.
                     self.text_glyph_budget.confirm();

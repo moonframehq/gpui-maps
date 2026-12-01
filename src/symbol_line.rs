@@ -338,19 +338,26 @@ pub fn part_anchors_across(parts: &[LineString<i32>], spacing_tile_units: f64) -
 /// right-to-left on screen is re-placed against the REVERSED line, and the
 /// same anchor addressed from the other end is `line_length(line) -
 /// centre_distance`. Exposed rather than recomputed at the call site so the
-/// two measurements are one measurement -- `place_glyphs_along` walks
-/// [`segment_lengths`] and so does this, and a caller that summed the
+/// two measurements are one measurement -- `place_glyphs_along` sums
+/// [`segment_length`] over the same pairs in the same order, and so does this, and a caller that summed the
 /// vertices itself could disagree with it by a rounding step and push the
 /// flipped run off the end of its own line.
 ///
 /// `0.0` for a degenerate line, which is what `place_glyphs_along` refuses
 /// on anyway.
 pub fn line_length(line: &LineString<i32>) -> f64 {
-    let points: Vec<Point<i32>> = line.points().collect();
-    if points.len() < 2 {
+    if line.0.len() < 2 {
         return 0.0;
     }
-    segment_lengths(&points).1
+    line.0.windows(2).map(|pair| segment_length(pair[0], pair[1])).fold(0.0, |total, len| total + len)
+}
+
+/// One segment's length: the measure [`segment_lengths`] takes of each pair.
+#[inline]
+fn segment_length(a: Coord<i32>, b: Coord<i32>) -> f64 {
+    let dx = (b.x - a.x) as f64;
+    let dy = (b.y - a.y) as f64;
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// Each segment's length, and their total. Separated so the anchor walk and
@@ -359,9 +366,7 @@ fn segment_lengths(points: &[Point<i32>]) -> (Vec<f64>, f64) {
     let mut lengths = Vec::with_capacity(points.len().saturating_sub(1));
     let mut total = 0.0f64;
     for pair in points.windows(2) {
-        let dx = (pair[1].x() - pair[0].x()) as f64;
-        let dy = (pair[1].y() - pair[0].y()) as f64;
-        let len = (dx * dx + dy * dy).sqrt();
+        let len = segment_length(pair[0].0, pair[1].0);
         lengths.push(len);
         total += len;
     }
@@ -439,14 +444,50 @@ pub fn place_glyphs_along(
     advances: &[f64],
     max_angle_delta: f64,
 ) -> Option<Vec<GlyphAlong>> {
+    place_glyphs_on(&line.0, false, centre_distance, advances, max_angle_delta)
+}
+
+/// [`place_glyphs_along`] on `line` walked from its LAST vertex to its
+/// first: the same placements as on a reversed copy of the line, without
+/// the copy. `centre_distance` is measured from the last vertex.
+pub fn place_glyphs_along_reversed(
+    line: &LineString<i32>,
+    centre_distance: f64,
+    advances: &[f64],
+    max_angle_delta: f64,
+) -> Option<Vec<GlyphAlong>> {
+    place_glyphs_on(&line.0, true, centre_distance, advances, max_angle_delta)
+}
+
+/// The walk of [`place_glyphs_along`] over `coords`, front to back or, with
+/// `reversed`, back to front.
+///
+/// The line's own vertices, never a copy: this runs for every line label on
+/// every frame. `Point` wraps `Coord`, and vertex `i` of the reversed walk
+/// is the vertex a reversed copy holds at `i`, so the arithmetic is the
+/// same on the same values in the same order.
+fn place_glyphs_on(
+    coords: &[Coord<i32>],
+    reversed: bool,
+    centre_distance: f64,
+    advances: &[f64],
+    max_angle_delta: f64,
+) -> Option<Vec<GlyphAlong>> {
     if advances.is_empty() {
         return None;
     }
-    let points: Vec<Point<i32>> = line.points().collect();
-    if points.len() < 2 {
+    let n = coords.len();
+    if n < 2 {
         return None;
     }
-    let (segment_lengths, total) = segment_lengths(&points);
+    let vertex = |i: usize| if reversed { coords[n - 1 - i] } else { coords[i] };
+    let mut segment_lengths = Vec::with_capacity(n - 1);
+    let mut total = 0.0f64;
+    for i in 0..n - 1 {
+        let len = segment_length(vertex(i), vertex(i + 1));
+        segment_lengths.push(len);
+        total += len;
+    }
     if total <= 0.0 {
         return None;
     }
@@ -468,7 +509,7 @@ pub fn place_glyphs_along(
         // edge: through a bend the leading edge of a wide glyph and its
         // trailing edge are at different headings, and centring is what keeps
         // the run evenly spaced instead of bunching on the inside of a curve.
-        placements.push(glyph_at_distance(&points, &segment_lengths, cursor + advance / 2.0)?);
+        placements.push(glyph_at_distance(&vertex, &segment_lengths, cursor + advance / 2.0)?);
         cursor += advance;
     }
 
@@ -492,20 +533,24 @@ pub fn place_glyphs_along(
 /// Resolves a distance along the polyline to an UNROUNDED glyph position
 /// and the raw segment it lies in -- [`anchor_at_distance`] without the
 /// snap to a whole tile unit (see [`GlyphAlong`]).
-fn glyph_at_distance(points: &[Point<i32>], segment_lengths: &[f64], distance: f64) -> Option<GlyphAlong> {
+fn glyph_at_distance(
+    vertex: &impl Fn(usize) -> Coord<i32>,
+    segment_lengths: &[f64],
+    distance: f64,
+) -> Option<GlyphAlong> {
     let mut remaining = distance;
     for (i, &len) in segment_lengths.iter().enumerate() {
         if len <= 0.0 {
             continue;
         }
         if remaining <= len {
-            let (a, b) = (points[i], points[i + 1]);
+            let (a, b) = (vertex(i), vertex(i + 1));
             let t = remaining / len;
             let at = (
-                a.x() as f64 + (b.x() - a.x()) as f64 * t,
-                a.y() as f64 + (b.y() - a.y()) as f64 * t,
+                a.x as f64 + (b.x - a.x) as f64 * t,
+                a.y as f64 + (b.y - a.y) as f64 * t,
             );
-            return Some(GlyphAlong { at, segment_start: a, segment_end: b });
+            return Some(GlyphAlong { at, segment_start: Point(a), segment_end: Point(b) });
         }
         remaining -= len;
     }
@@ -1501,6 +1546,25 @@ mod tests {
     /// This is what `symbol_pass::line_glyph_quads` does when a run would
     /// read backwards on screen, so it is worth pinning as geometry rather
     /// than discovering as a rendering artifact.
+    #[test]
+    fn the_reversed_walk_is_bit_identical_to_walking_a_reversed_copy() {
+        // `place_glyphs_along_reversed` exists so a run that reads right to
+        // left is flipped without copying its line; it must place exactly
+        // what the copy placed, to the bit.
+        let forward = line(&[(0, 0), (700, 13), (900, 610), (1500, 655), (1520, 1400)]);
+        let copy = LineString(forward.0.iter().rev().copied().collect());
+        let advances = [31.5, 18.25, 40.0, 22.0, 27.75, 35.0];
+        for centre in [150.0, 600.0, 1111.1, 1800.0] {
+            let a = place_glyphs_along(&copy, centre, &advances, MAX_GLYPH_ANGLE_RAD);
+            let b = place_glyphs_along_reversed(&forward, centre, &advances, MAX_GLYPH_ANGLE_RAD);
+            assert_eq!(a.is_some(), b.is_some(), "centre {centre}");
+            for (x, y) in a.unwrap_or_default().iter().zip(b.unwrap_or_default().iter()) {
+                assert_eq!((x.at.0.to_bits(), x.at.1.to_bits()), (y.at.0.to_bits(), y.at.1.to_bits()));
+                assert_eq!((x.segment_start, x.segment_end), (y.segment_start, y.segment_end));
+            }
+        }
+    }
+
     #[test]
     fn a_run_placed_against_the_reversed_line_is_the_same_run_backwards() {
         let forward = line(&[(0, 0), (600, 0), (600, 600)]);

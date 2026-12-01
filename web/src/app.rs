@@ -323,50 +323,62 @@ const DOUBLE_TAP_MS: f64 = 350.0;
 /// ...and within this many CSS pixels of it.
 const DOUBLE_TAP_PX: f32 = 40.0;
 
-/// How many milliseconds of tessellation one frame may spend.
-///
-/// Crossing an integer zoom re-bakes every visible tile (their `PaintPlan`s
-/// were resolved at the old zoom), so without a ration a zoom step is a
-/// third-of-a-second freeze. Native avoids this entirely by baking on a tokio
-/// worker; a browser main thread has no worker to hand it to, so the work is
-/// spread over frames instead. See the spec -- this is the single biggest
-/// thing phase 2 inherits.
-///
-/// # Why a millisecond budget and not a tile count
-///
-/// This was `BAKES_PER_FRAME: usize = 2`, justified by an ESTIMATE of "~15 ms
-/// for a dense tile". Measured over the sixteen-tile Singapore cover, five
-/// page loads: the MEAN bake is 7.1-8.1 ms and the WORST single bake is
-/// 20.7-26.4 ms. Both halves of that matter, and they point opposite ways.
-///
-/// A count of two costs 15 ms on a mean tile -- a frame, near enough -- and
-/// 41-53 ms on two dense ones, which is three dropped frames. Lowering the
-/// count to one would fix the freeze and halve the fill rate for every cheap
-/// tile that never needed the protection. No single count serves a
-/// distribution that wide.
-///
-/// A time budget serves both, because it is a budget against the thing
-/// actually being protected. Cheap tiles run three or four to a frame; a
-/// dense one runs alone. The budget is checked BEFORE each tile and the first
-/// is always taken, so a single tile costing more than the whole budget still
-/// makes progress -- the frame it overruns is unavoidable, and it is one
-/// frame instead of the two or three a pair of them would cost.
-///
-/// 12, so that the mean case still fits two tiles and the fill rate is
-/// unchanged from the count of two it replaces. It is not 16.7: the frame
-/// also has to plan, draw, and submit.
-///
-/// Measured, five page loads each, as the worst SINGLE frame's bake spend:
-///
-///     count of 2       40.3-44.2 ms      full cover 309-496 ms
-///     12 ms budget     24.5-32.7 ms      full cover 305-431 ms
-///
-/// A 28% cut in the worst frame with the fill rate unchanged and neither
-/// range overlapping. The residual overrun is inherent to checking a budget
-/// before doing the work: a 5 ms tile passes the check and a 26 ms tile may
-/// follow it. Bounding that too would mean predicting a tile's cost before
-/// tessellating it, which nothing here can do.
-const BAKE_BUDGET_MS_PER_FRAME: f64 = 12.0;
+// The bake budget: how many milliseconds of tessellation one frame may spend.
+// Its history, kept here; the frame loop's deadline is now
+// `render::bake_clock` (see the last paragraph).
+//
+// Crossing an integer zoom re-bakes every visible tile (their `PaintPlan`s
+// were resolved at the old zoom), so without a ration a zoom step is a
+// third-of-a-second freeze. Native avoids this entirely by baking on a tokio
+// worker; a browser main thread has no worker to hand it to, so the work is
+// spread over frames instead. See the spec -- this is the single biggest
+// thing phase 2 inherits.
+//
+// # Why a millisecond budget and not a tile count
+//
+// This was `BAKES_PER_FRAME: usize = 2`, justified by an ESTIMATE of "~15 ms
+// for a dense tile". Measured over the sixteen-tile Singapore cover, five
+// page loads: the MEAN bake is 7.1-8.1 ms and the WORST single bake is
+// 20.7-26.4 ms. Both halves of that matter, and they point opposite ways.
+//
+// A count of two costs 15 ms on a mean tile -- a frame, near enough -- and
+// 41-53 ms on two dense ones, which is three dropped frames. Lowering the
+// count to one would fix the freeze and halve the fill rate for every cheap
+// tile that never needed the protection. No single count serves a
+// distribution that wide.
+//
+// A time budget serves both, because it is a budget against the thing
+// actually being protected. Cheap tiles run three or four to a frame; a
+// dense one runs alone. The budget is checked BEFORE each tile and the first
+// is always taken, so a single tile costing more than the whole budget still
+// makes progress -- the frame it overruns is unavoidable, and it is one
+// frame instead of the two or three a pair of them would cost.
+//
+// 12, so that the mean case still fits two tiles and the fill rate is
+// unchanged from the count of two it replaces. It is not 16.7: the frame
+// also has to plan, draw, and submit.
+//
+// Measured, five page loads each, as the worst SINGLE frame's bake spend:
+//
+//     count of 2       40.3-44.2 ms      full cover 309-496 ms
+//     12 ms budget     24.5-32.7 ms      full cover 305-431 ms
+//
+// A 28% cut in the worst frame with the fill rate unchanged and neither
+// range overlapping. The residual overrun was inherent to checking a budget
+// before a whole tile: a 5 ms tile passed the check and a 26 ms tile could
+// follow it (35-50 ms single bakes on the 2026-11-19 Tokyo zoom sweep).
+//
+// Since 2026-11-19 the check runs between UNITS of a bake instead of
+// between tiles (`MapApp::step_bake`): a style match, one op, one
+// extrusion feature, a chunk of the GPU split, the upload. A tile bakes
+// over as many frames as it needs and a frame overruns by at most one unit
+// (the largest is one lyon fill of one large polygon, 6-8 ms on the web
+// build). The decode shares this budget.
+//
+// Since the issue 08 follow-up (2026-11-19, `perf-web-bake-budget`) the
+// frame loop's bake has no fixed 12 ms budget: `render::bake_clock` stops
+// it before a unit that would not fit, with that unit's stage margin and
+// this frame's measured draw, in the display interval.
 
 /// The caller overlays' share of a frame: index builds, point views and
 /// overlay tile bakes run inline until this is spent (at least one bake a
@@ -426,6 +438,13 @@ const MAX_RASTER_TILES: usize = 48;
 /// the request at the instant the hole appears, when the network is already
 /// saturated with the tiles the user is waiting for.
 const DEFAULT_PREFETCH_ZOOM_DELTA: u8 = 4;
+
+/// Past this fraction of the way to the next integer zoom, the next zoom's
+/// cover is fetched, decoded and baked ahead of the crossing
+/// ([`MapApp::next_zoom_cover`]), as native's `next_zoom_prefetch_tiles`
+/// does (0.7 there too). On the web the bake is on the frame thread, so this
+/// is what fills the frames before a crossing, which otherwise bake nothing.
+const NEXT_ZOOM_PREFETCH_FRACT: f64 = 0.5;
 
 /// How far below an uncovered tile `covering_descendants` looks. 3, matching
 /// both MapLibre engines (`tile_manager.ts:95`, `maxOverzooming = 3`); native
@@ -605,12 +624,18 @@ struct Metrics {
     requests_prefetch: u64,
     bakes_cover: u64,
     bakes_prefetch: u64,
+    /// Bakes of next-zoom prefetch tiles, at their own zoom
+    /// ([`MapApp::next_zoom_cover`]). Not in `bakes_prefetch`.
+    bakes_next_zoom: u64,
+    /// Parked prefetch bakes resumed with their progress
+    /// ([`MapApp::parked_bakes`]).
+    bakes_resumed: u64,
     bytes_cover: u64,
     bytes_prefetch: u64,
     /// Milliseconds spent inside `match_tile` + `tessellate_plan`, summed
     /// over every bake.
     ///
-    /// This is the scarce resource `BAKE_BUDGET_MS_PER_FRAME` rations, and
+    /// This is the scarce resource the frame's bake deadline rations, and
     /// until it was measured the ration was set against an ESTIMATE -- the
     /// "~15 ms for a dense tile" in that constant's doc comment. It is also
     /// the only startup cost that is purely this crate's own CPU, so it is
@@ -653,8 +678,8 @@ impl Metrics {
              \"holes_ancestor_unbaked\":{},\"stale\":{},\
              \"descendant_stand_ins\":{},\"ancestor_stand_ins\":{},\
              \"requests_cover\":{},\"requests_prefetch\":{},\
-             \"bakes_cover\":{},\"bakes_prefetch\":{},\
-             \"bytes_cover\":{},\"bytes_prefetch\":{},\"bake_ms\":{:.1},\
+             \"bakes_cover\":{},\"bakes_prefetch\":{},\"bakes_next_zoom\":{},\
+             \"bakes_resumed\":{},\"bytes_cover\":{},\"bytes_prefetch\":{},\"bake_ms\":{:.1},\
              \"bake_ms_max\":{:.1},\"bake_ms_frame_max\":{:.1}}}",
             mode.index(),
             self.frames,
@@ -670,6 +695,8 @@ impl Metrics {
             self.requests_prefetch,
             self.bakes_cover,
             self.bakes_prefetch,
+            self.bakes_next_zoom,
+            self.bakes_resumed,
             self.bytes_cover,
             self.bytes_prefetch,
             self.bake_ms,
@@ -1101,6 +1128,11 @@ const MAX_CONCURRENT_FETCHES: usize = 8;
 /// Main-thread time the frame loop may spend decoding arrived tiles, checked
 /// between tiles (the first is unconditional). See `MapApp::decode_arrived`.
 const DECODE_BUDGET_MS_PER_FRAME: f64 = 4.0;
+
+/// Prefetch bakes parked with their progress when a cover tile needs the
+/// bake ([`MapApp::parked_bakes`]). Each holds a partial mesh (a dense
+/// tile's is tens of MB of wasm memory, which never shrinks), so few.
+const MAX_PARKED_BAKES: usize = 2;
 
 /// [`query_param`] parsed as a finite `f64`. A malformed or infinite value
 /// is `None` rather than a panic or a NaN camera -- the same rule the native
@@ -2069,8 +2101,10 @@ async fn load_font(app: Rc<RefCell<MapApp>>, format: wgpu::TextureFormat) {
 /// build looks like before `MapView::set_sprites` is called, right down to
 /// `icon_atlas_size` being `(0, 0)` and every icon-bearing feature drawing
 /// its text and skipping its icon.
+///
+/// The `IconPipeline` is NOT in here: it is [`MapApp::icon_pipeline`],
+/// shared with the line-placed glyphs, which must not wait for the sheet.
 struct Icons {
-    pipeline: IconPipeline,
     /// The bind group over the packed atlas TEXTURE. Built once, at load;
     /// the texture itself is owned by the bind group and nothing else holds
     /// it, which is why this field and not a `wgpu::Texture` is what is
@@ -2217,6 +2251,7 @@ async fn load_sprites(app: Rc<RefCell<MapApp>>, format: wgpu::TextureFormat) {
         }
     };
     let sheet_bytes = json.len() + png.len();
+    app.borrow_mut().startup.mark_once("sprites fetched");
     let manifest = match crate::sprite::parse_sprite_manifest(&json) {
         Ok(manifest) => manifest,
         Err(err) => {
@@ -2237,6 +2272,7 @@ async fn load_sprites(app: Rc<RefCell<MapApp>>, format: wgpu::TextureFormat) {
         }
     };
     let decoded_ms = now_ms() - started;
+    app.borrow_mut().startup.mark_once("sprites decoded");
     let names: Vec<String> = {
         // Sorted, so the packed atlas is the same texture on every load and
         // a screenshot diff is not defeated by `HashMap` iteration order.
@@ -2250,8 +2286,10 @@ async fn load_sprites(app: Rc<RefCell<MapApp>>, format: wgpu::TextureFormat) {
         rects.iter().map(|(name, rect)| ((rect.x, rect.y), name.clone())).collect();
 
     let mut app_mut = app.borrow_mut();
-    let pipeline = IconPipeline::new(&app_mut.ctx, format);
-    let bind_group = pipeline.upload_atlas(&app_mut.ctx, &atlas_image);
+    let app_mut = &mut *app_mut;
+    let ctx = &app_mut.ctx;
+    let pipeline = app_mut.icon_pipeline.get_or_insert_with(|| IconPipeline::new(ctx, format));
+    let bind_group = pipeline.upload_atlas(ctx, &atlas_image);
     log(&format!(
         "sprites: {sheet_entries} entries, {sheet_bytes} B over 2 files, decoded in \
          {decoded_ms:.0} ms, packed to {}x{} ({:.1} MB on the GPU), total {:.0} ms",
@@ -2261,7 +2299,6 @@ async fn load_sprites(app: Rc<RefCell<MapApp>>, format: wgpu::TextureFormat) {
         now_ms() - started,
     ));
     app_mut.icons = Some(Icons {
-        pipeline,
         bind_group,
         rects,
         by_origin,
@@ -2365,6 +2402,162 @@ fn backing_store_size(css_width: f32, css_height: f32, dpr: f32, max_dim: u32) -
     (width, height, scale)
 }
 
+/// A basemap tile bake in progress ([`MapApp::step_bake`]): the stages of
+/// the one-call bake, run a unit at a time under the frame's budget, so a
+/// dense tile spreads over a few frames instead of overrunning one.
+struct BakeJob {
+    tile: TileId,
+    is_prefetch: bool,
+    /// The display zoom the bake resolves the style at (`GpuTile::baked_zoom`).
+    zoom: u8,
+    /// `MapApp::tile_zoom` when the bake started, for `symbol-spacing`.
+    tile_zoom: u8,
+    decoded: Rc<DecodedTile>,
+    /// The style it started under: a style swap drops the bake.
+    style: Rc<Style>,
+    stage: BakeStage,
+    /// Match, tessellation, symbols and extrusions so far (`Metrics::bake_ms`).
+    cpu_ms: f64,
+}
+
+impl BakeJob {
+    fn new(tile: TileId, is_prefetch: bool, zoom: u8, tile_zoom: u8, decoded: Rc<DecodedTile>, style: Rc<Style>) -> Self {
+        Self { tile, is_prefetch, zoom, tile_zoom, decoded, style, stage: BakeStage::Match, cpu_ms: 0.0 }
+    }
+}
+
+/// One frame's polls for [`MapApp::decode_arrived`] and [`MapApp::bake_some`]:
+/// the frame's [`FrameDeadline`], the kind of unit about to run, and the
+/// kind of draw that will follow (it grows when a tile is installed). Each
+/// poll closes the unit before it and records its time per kind, for the
+/// clock's margins and for `TickSample::*_unit_ms`.
+struct FramePoll {
+    deadline: FrameDeadline,
+    /// When this call started, and its own cap since then (the decode's
+    /// [`DECODE_BUDGET_MS_PER_FRAME`]; infinite for the bake).
+    started: f64,
+    cap_ms: f64,
+    /// When this frame's decode and bake started, together: the origin of
+    /// the deadline's minimum work ([`FrameDeadline::fits_with_floor`]).
+    work_started: f64,
+    after: std::cell::Cell<FrameKind>,
+    /// The unit in progress and the largest unit of each kind this call
+    /// closed. A unit the deadline refused is never closed (it did not
+    /// run), so it adds no near-zero sample to the margins.
+    timer: UnitTimer,
+    /// Tiles installed in this frame, and the most allowed.
+    installs: std::cell::Cell<u32>,
+    max_installs: u32,
+}
+
+impl FramePoll {
+    fn new(deadline: FrameDeadline, after: FrameKind, cap_ms: f64, max_installs: u32, work_started: f64) -> Self {
+        let now = now_ms();
+        Self {
+            deadline,
+            started: now,
+            cap_ms,
+            work_started,
+            after: std::cell::Cell::new(after),
+            timer: UnitTimer::new(UnitKind::Match, now),
+            installs: std::cell::Cell::new(0),
+            max_installs,
+        }
+    }
+
+    /// The hidden-tab pump's: no deadline, no install limit.
+    fn unbounded() -> Self {
+        Self::new(FrameDeadline::UNBOUNDED, FrameKind::Plain, f64::INFINITY, u32::MAX, now_ms())
+    }
+
+    /// Whether to stop before a unit of `next`: closes the unit before it
+    /// (if one ran: not after a refusal), then asks the deadline. Never
+    /// called before a frame's first unit.
+    fn stop_before(&self, next: UnitKind) -> bool {
+        let now = now_ms();
+        self.timer.next(next, now);
+        let stop =
+            now - self.started >= self.cap_ms || !self.deadline.fits_with_floor(self.work_started, now, next, self.after.get());
+        if stop {
+            self.timer.refused();
+        }
+        stop
+    }
+
+    /// The draw kind an install brings: none for a tile this frame does
+    /// not draw (a next-zoom prefetch), else a label re-layout.
+    fn install_kind(draws: bool, first_of_bucket: bool) -> FrameKind {
+        match (draws, first_of_bucket) {
+            (false, _) => FrameKind::Plain,
+            (true, true) => FrameKind::FirstInstall,
+            (true, false) => FrameKind::Install,
+        }
+    }
+
+    /// Whether a finished tile may be installed now, as a unit that is not
+    /// the frame's first: under the install limit, and with room for the
+    /// upload and the longer draw an install brings.
+    fn may_install(&self, draws: bool, first_of_bucket: bool) -> bool {
+        if self.installs.get() >= self.max_installs {
+            return false;
+        }
+        let after = self.after.get().max(Self::install_kind(draws, first_of_bucket));
+        self.deadline.fits(now_ms(), UnitKind::Upload, after)
+    }
+
+    /// A tile was installed: the rest of the frame plans for its draw.
+    fn installed(&self, draws: bool, first_of_bucket: bool) {
+        self.installs.set(self.installs.get() + 1);
+        self.after.set(self.after.get().max(Self::install_kind(draws, first_of_bucket)));
+    }
+
+    /// Closes the last unit, unless the deadline refused it; returns the
+    /// per-kind maxima.
+    fn finish(&self) -> [f64; UNIT_KINDS] {
+        self.timer.finish(now_ms())
+    }
+}
+
+use crate::render::bake_clock::{BakeClock, FrameDeadline, FrameKind, UnitKind, UnitTimer, UNIT_KINDS};
+
+/// Where a [`BakeJob`] is, with what the stages so far produced.
+///
+/// Not boxed: there is one live bake, moved once per unit.
+#[allow(clippy::large_enum_variant)]
+enum BakeStage {
+    /// `style::match_tile_static`.
+    Match,
+    /// `style::resolve_plan` of the static match, at the bake's zoom.
+    Resolve(crate::style::TileMatch),
+    /// The flat mesh, op by op.
+    Tessellate(crate::style::PaintPlan, crate::render::PlanTessellation),
+    /// `style::match_tile_symbols`.
+    Symbols(crate::style::PaintPlan, crate::render::TileMesh),
+    /// The extrusion mesh, feature by feature.
+    Extrude(
+        crate::style::PaintPlan,
+        crate::render::TileMesh,
+        Rc<crate::style::SymbolPlan>,
+        crate::render::extrusion::ExtrusionTessellation,
+    ),
+    /// The GPU split, chunk by chunk; `None` with the compact bodies off.
+    Split(
+        crate::render::TileMesh,
+        Rc<crate::style::SymbolPlan>,
+        crate::render::extrusion::ExtrusionMesh,
+        Option<crate::render::compact::SplitJob>,
+    ),
+    /// The upload; `None` installs the mesh unsplit.
+    Upload(
+        crate::render::TileMesh,
+        Rc<crate::style::SymbolPlan>,
+        crate::render::extrusion::ExtrusionMesh,
+        Option<crate::render::compact::SplitTileMesh>,
+    ),
+    /// Only while a stage runs.
+    Taken,
+}
+
 /// One tile's GPU residency: its buffers, its model uniform, and the zoom its
 /// `PaintPlan` was resolved at.
 ///
@@ -2373,6 +2566,18 @@ fn backing_store_size(css_width: f32, css_height: f32, dpr: f32, max_dim: u32) -
 /// so crossing a bucket makes every mesh stale even though the geometry did
 /// not move. Native calls this `bake_zoom` and re-bakes lazily in `plan_for`;
 /// the same check is `baked_zoom != display_zoom` below.
+/// A symbol plan the label warm baked ahead (`MapApp::warm_label_plans`):
+/// `style::match_tile_symbols` at the bucket ahead, the call `bake_some`
+/// makes for the tile on the crossing frame. Taken only for the same zoom,
+/// style and decoded tile (both by `Rc::ptr_eq`), so it is the plan that
+/// bake would have made.
+struct WarmSymbols {
+    zoom: u8,
+    style: Rc<Style>,
+    decoded: Rc<DecodedTile>,
+    plan: Rc<crate::style::SymbolPlan>,
+}
+
 struct GpuTile {
     baked_zoom: u8,
     buffers: TileBuffers,
@@ -2610,6 +2815,45 @@ struct FrameSample {
 /// number the same run is reporting.
 const MAX_FRAME_SAMPLES: usize = 8192;
 
+/// One `requestAnimationFrame` tick's main-thread work, split by stage,
+/// drawn or not ([`map_tick_samples_json`]). [`FrameSample`] covers only the
+/// draw; a long frame during a zoom is mostly the work BEFORE the draw
+/// (decode, bake), which this records beside it. `*_unit` is the longest
+/// single piece of that stage no budget check could interrupt.
+#[derive(Clone, Copy, Default)]
+struct TickSample {
+    /// This tick's rAF delta: it shows the PREVIOUS tick's overrun.
+    interval_ms: f32,
+    /// The whole callback, top to bottom.
+    tick_ms: f32,
+    decode_ms: f32,
+    decode_unit_ms: f32,
+    /// `bake_some` end to end, and its stages summed over the tick.
+    bake_ms: f32,
+    match_ms: f32,
+    tess_ms: f32,
+    symbols_ms: f32,
+    extrusion_ms: f32,
+    split_ms: f32,
+    upload_ms: f32,
+    /// The longest step `bake_some` ran without a budget check.
+    bake_unit_ms: f32,
+    overlay_ms: f32,
+    /// `draw` end to end, and its label pass (`FrameSample::symbol_ms`).
+    draw_ms: f32,
+    label_ms: f32,
+    /// Bake steps run, and tiles whose bake finished.
+    bake_steps: u16,
+    tiles_baked: u16,
+    /// The bake clock's room at the start of the decode: the frame's
+    /// deadline less the time already spent ([`crate::render::bake_clock`]).
+    budget_ms: f32,
+    /// This frame's ancestor stand-ins and bucket-behind tiles
+    /// (`FramePlan`), for where a sweep's fill rate went.
+    stand_ins: u16,
+    stale: u16,
+}
+
 struct MapApp {
     ctx: GpuContext,
     /// Kept so a resize can re-read the CSS box and rewrite the backing
@@ -2713,6 +2957,14 @@ struct MapApp {
     /// re-fetching. Native's `decoded_cache`, minus the bound.
     decoded: HashMap<TileId, Rc<DecodedTile>>,
     gpu_tiles: HashMap<TileId, GpuTile>,
+    /// The label warm of a zoom gesture (`symbol_pass::LabelWarm`): which
+    /// bucket ahead, and how far its tiles' labels are shaped.
+    label_warm: crate::symbol_pass::LabelWarm,
+    /// Symbol plans baked ahead for the warm's bucket, for tiles the cover
+    /// keeps across the crossing (above the source's ceiling): `bake_some`
+    /// takes one instead of baking it again on the crossing frame. See
+    /// [`WarmSymbols`].
+    warm_symbols: HashMap<TileId, WarmSymbols>,
     inflight: HashSet<TileId>,
     /// Requests waiting to be sent, and the ones on the wire, by priority.
     /// The payload is `(is_prefetch, url)`. See [`Self::request_missing_tiles`].
@@ -2837,6 +3089,16 @@ struct MapApp {
 
     /// The icon renderer, once its sprite sheet has landed. See [`Icons`].
     icons: Option<Icons>,
+    /// The one pipeline both the sprite atlas and the line-placed glyph
+    /// atlas draw through (`IconPipeline::render_batches`). Built on the
+    /// first frame that has line-placed glyphs, or when the sheet lands,
+    /// whichever is first -- never tied to the sheet alone, so a road name
+    /// draws with the first tiles and not after the sprite sheet's fetch
+    /// (engine-perf issue 03). Native builds it with its `GpuState`
+    /// (`map_view.rs::initial_icon_gpu_state`) for the same reason. Lazy
+    /// rather than built in `run`, so that a WebGL2 page does not compile
+    /// one more program in front of its first triangle.
+    icon_pipeline: Option<IconPipeline>,
 
     /// Which retention behaviour is active. See [`Mode`].
     mode: Mode,
@@ -2896,6 +3158,9 @@ struct MapApp {
     rotate_samples: RotateSamples,
     /// `now_ms` of the last `advance`, for the eases' `dt`.
     last_advance_ms: Option<f64>,
+    /// The page's animation frame interval, for the label warm's budget
+    /// (`symbol_pass::label_warm_budget_in`).
+    frame_interval: crate::symbol_pass::FrameInterval,
     /// Set on a touch `pointerdown` that is the first (and so far only)
     /// finger down -- `(pointer_id, down_time_ms, down_x, down_y)` -- and
     /// consumed on that same pointer's `pointerup` to decide whether the
@@ -2943,6 +3208,31 @@ struct MapApp {
     /// Reported, so a run that overflowed cannot be mistaken for one that
     /// did not.
     frame_samples_dropped: u32,
+    /// The tick in progress ([`TickSample`]); pushed to `tick_samples` at
+    /// the end of the frame loop's callback.
+    /// The display zoom the last frame's bake budget saw ([`Self::bake_budget_ms`]).
+    bake_zoom_seen: Option<u8>,
+    /// The basemap bake in progress, if any ([`Self::step_bake`]).
+    bake_job: Option<BakeJob>,
+    /// Prefetch bakes that gave way to a cover tile, with their progress,
+    /// resumed when their tile's turn comes ([`Self::bake_some`]).
+    parked_bakes: crate::render::bake_clock::Parked<BakeJob>,
+    /// The frame loop's bake deadline, from this page's own recent frames
+    /// ([`crate::render::bake_clock`]).
+    bake_clock: BakeClock,
+    /// Tiles installed since the display zoom bucket last changed: the
+    /// first one's label layout is the expensive one.
+    bucket_installs: u32,
+    /// Last frame's camera `(lon, lat, zoom, pitch, bearing)`, for the
+    /// clock's still-camera bonus.
+    bake_camera_seen: Option<[f64; 5]>,
+    /// From the frame loop's bake to the end of its tick: the frame's kind,
+    /// when the bake ended, and whether the frame drew.
+    tick_after: Option<(FrameKind, f64, bool)>,
+    /// The vector tile decode in progress, if any ([`Self::step_decode`]).
+    decoding: Option<(TileId, crate::mvt::TileDecoder)>,
+    tick: TickSample,
+    tick_samples: std::collections::VecDeque<TickSample>,
     /// The rAF delta of the frame in progress, handed from
     /// `record_frame_stamp` (which sees it) to `draw` (which records it).
     last_interval_ms: f32,
@@ -3036,6 +3326,43 @@ impl MapApp {
         self.last_cover_reach.set(reach);
         self.last_building_reach.set(building_reach);
         tiles
+    }
+
+    /// The next integer zoom's cover, once the camera is past
+    /// [`NEXT_ZOOM_PREFETCH_FRACT`] of the way to it and only while that
+    /// zoom is still a new source zoom (above the source's ceiling the next
+    /// bucket re-bakes the same tiles, and a tile has one mesh slot). Empty
+    /// outside [`Mode::Prefetch`] and, as native's
+    /// `PREFETCH_SKIP_THRESHOLD`, when the visible cover (`cover_len`) is
+    /// already three quarters of [`MAX_GPU_TILES`].
+    ///
+    /// Its tiles are fetched in [`crate::fetch_queue::FetchClass::NextZoom`],
+    /// after the cover and the coarse cover, and baked last, at the zoom
+    /// they will be drawn at ([`MapApp::bake_zoom`]), so the crossing finds
+    /// them fresh. A tile the camera never reaches is not drawn: it is not
+    /// in the cover at the lower zoom.
+    fn next_zoom_cover(&self, cover_len: usize) -> Vec<TileId> {
+        if self.mode != Mode::Prefetch || cover_len >= MAX_GPU_TILES * 3 / 4 {
+            return Vec::new();
+        }
+        let camera = self.camera_control.camera();
+        let current = self.display_zoom();
+        if camera.zoom.fract() <= NEXT_ZOOM_PREFETCH_FRACT || current >= source_max_zoom() {
+            return Vec::new();
+        }
+        let next = current + 1;
+        let mut ahead = *camera;
+        ahead.zoom = f64::from(next);
+        let request = crate::render::frame_plan::building_cover_request(&self.style.layers, ahead.zoom, next);
+        let globe = crate::render::globe::GlobeCover::new(&crate::render::globe::globe_frame(&ahead));
+        crate::render::cover_plan::tile_cover(next, &globe, || crate::render::cover_plan::flat_cover(&ahead, request).tiles)
+    }
+
+    /// The zoom `tile` is baked at: the display zoom, or a next-zoom
+    /// prefetch tile's own zoom ([`Self::next_zoom_cover`]) -- the bucket it
+    /// will be drawn in. Native's `MapView::bake_zoom`.
+    fn bake_zoom(&self, tile: TileId) -> u8 {
+        tile.z.max(self.display_zoom())
     }
 
     /// The coarse prefetch cover: the same viewport, covered at
@@ -3378,10 +3705,12 @@ impl MapApp {
             keys(&self.raster_cover().0, TileKind::Raster)
         };
         let coarse = keys(&self.prefetch_cover(), TileKind::Vector);
+        let next_zoom = keys(&self.next_zoom_cover(cover.len()), TileKind::Vector);
         let mut wanted = crate::fetch_queue::Wanted::new();
         wanted.add(FetchClass::Visible, &cover);
         wanted.add(FetchClass::Visible, &raster);
         wanted.add(FetchClass::Coarse, &coarse);
+        wanted.add(FetchClass::NextZoom, &next_zoom);
         wanted
     }
 
@@ -3530,71 +3859,241 @@ impl MapApp {
     /// Decoding used to run inside each fetch's completion, unbudgeted, for
     /// whatever tile it was: after a tilted pan, a burst of stale arrivals
     /// could decode dozens of tiles between two frames.
-    fn decode_arrived(&mut self, budget_ms: f64) -> bool {
-        if self.arrived.is_empty() {
+    fn decode_arrived(&mut self, fp: &FramePoll) -> bool {
+        if self.arrived.is_empty() && self.decoding.is_none() {
             return false;
         }
-        let retained = &self.retained;
-        let triage = self
-            .wanted
-            .triage(std::mem::take(&mut self.arrived), |(t, kind)| *kind == TileKind::Vector && retained.contains(t));
-        for ((tile, kind), _) in triage.stale {
-            match kind {
-                TileKind::Vector => self.inflight.remove(&tile),
-                TileKind::Raster => self.raster_inflight.remove(&tile),
-            };
-            self.stale_results_dropped += 1;
+        // Polled between units -- a tile's fingerprint, one MVT layer, one
+        // raster tile -- and never before this call's first, so a dense
+        // vector tile decodes over two or three frames instead of overrunning
+        // one; [`Self::bake_some`] polls its own budget the same way.
+        fp.timer.rename(UnitKind::Decode);
+        let poll = || fp.stop_before(UnitKind::Decode);
+        let mut ran = false;
+        // A decode carried over from last frame goes first: its tile was
+        // the most wanted when it landed, and its bytes are half read.
+        if let Some((tile, decoder)) = self.decoding.take() {
+            ran = true;
+            self.step_decode(tile, decoder, &poll);
         }
-        let started = now_ms();
-        let mut done = 0;
-        for ((tile, kind), (is_prefetch, bytes)) in triage.in_order {
-            if !crate::fetch_queue::may_start_another(done, now_ms() - started, budget_ms) {
-                self.arrived.push(((tile, kind), (is_prefetch, bytes)));
+        if !self.arrived.is_empty() {
+            let retained = &self.retained;
+            let triage = self
+                .wanted
+                .triage(std::mem::take(&mut self.arrived), |(t, kind)| *kind == TileKind::Vector && retained.contains(t));
+            for ((tile, kind), _) in triage.stale {
+                match kind {
+                    TileKind::Vector => self.inflight.remove(&tile),
+                    TileKind::Raster => self.raster_inflight.remove(&tile),
+                };
+                self.stale_results_dropped += 1;
+            }
+            for ((tile, kind), (is_prefetch, bytes)) in triage.in_order {
+                // A raster tile's image decode (10-30 ms) is a unit kind of
+                // its own, so it never sets the margin of a vector layer.
+                let unit = match kind {
+                    TileKind::Vector => UnitKind::Decode,
+                    TileKind::Raster => UnitKind::Raster,
+                };
+                if self.decoding.is_some() || (ran && fp.stop_before(unit)) {
+                    self.arrived.push(((tile, kind), (is_prefetch, bytes)));
+                    continue;
+                }
+                ran = true;
+                match kind {
+                    TileKind::Vector => {
+                        if is_prefetch {
+                            self.metrics.bytes_prefetch += bytes.len() as u64;
+                        } else {
+                            self.metrics.bytes_cover += bytes.len() as u64;
+                        }
+                        // The fingerprint is a unit of its own.
+                        let decoder = crate::mvt::TileDecoder::new(bytes);
+                        if poll() {
+                            self.decoding = Some((tile, decoder));
+                            continue;
+                        }
+                        self.step_decode(tile, decoder, &poll);
+                    }
+                    TileKind::Raster => {
+                        // Also when it is this call's first unit.
+                        fp.timer.rename(UnitKind::Raster);
+                        self.raster_inflight.remove(&tile);
+                        match crate::raster::decode_tile_at(&bytes, self.raster_config.tile_size, tile) {
+                            Ok(image) => {
+                                self.raster_retries.on_settled(tile);
+                                self.raster_decoded.insert(tile, Rc::new(image));
+                            }
+                            Err(err) => {
+                                // Never logs the URL or the bytes -- a tile URL
+                                // can carry an access token, and `decode_tile`'s
+                                // own error already omits both. See `src/raster.rs`.
+                                // Retried, like the vector decode: usually a
+                                // truncated body.
+                                let delay = self.raster_retries.on_failure(tile, now_ms(), None);
+                                log(&format!("imagery {tile:?} decode failed, retry in {:.1} s: {err:#}", delay / 1000.0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ran {
+            let units = fp.finish();
+            for kind in [UnitKind::Decode, UnitKind::Raster] {
+                self.bake_clock.record_unit(kind, units[kind as usize]);
+            }
+            self.tick.decode_unit_ms = self.tick.decode_unit_ms.max(fp.timer.unit_max() as f32);
+        }
+        ran
+    }
+
+    /// Decodes `tile`'s layers on until `poll` says stop. A tile whose
+    /// decode is not done waits in [`Self::decoding`], still counted in
+    /// `inflight` so nothing requests it again; a done one goes to
+    /// `decoded`, a failed one to the retry table.
+    fn step_decode(&mut self, tile: TileId, mut decoder: crate::mvt::TileDecoder, poll: &dyn Fn() -> bool) {
+        match decoder.step(poll) {
+            Ok(false) => self.decoding = Some((tile, decoder)),
+            Ok(true) => {
+                self.inflight.remove(&tile);
+                self.startup.mark_once("first tile decoded");
+                self.retries.on_settled(tile);
+                self.decoded.insert(tile, Rc::new(decoder.finish()));
+            }
+            // Usually a body cut off mid-transfer: retried.
+            Err(err) => {
+                self.inflight.remove(&tile);
+                let delay = self.retries.on_failure(tile, now_ms(), None);
+                log(&format!("decode {tile:?} failed, retry in {:.1} s: {err:#}", delay / 1000.0));
+            }
+        }
+    }
+
+    /// The kind of draw this frame starts out planning for
+    /// ([`crate::render::bake_clock`]): [`FrameKind::Crossing`] on the frame
+    /// that crosses a zoom bucket, whose label pass lays out the new bucket
+    /// (14-15 ms on the Tokyo sweep), so the bake there runs about one unit;
+    /// [`FrameKind::Plain`] otherwise. A crossing also restarts the bucket's
+    /// install count, so its first install plans for a fresh label layout.
+    fn frame_kind_at_start(&mut self) -> FrameKind {
+        let zoom = self.display_zoom();
+        let crossed = self.bake_zoom_seen.replace(zoom).is_some_and(|seen| seen != zoom);
+        if crossed {
+            self.bucket_installs = 0;
+            FrameKind::Crossing
+        } else {
+            FrameKind::Plain
+        }
+    }
+
+    /// `tile`'s symbol plan under `style` at `display_zoom` for a cover at
+    /// `tile_zoom`: the bake's `BakeStage::Symbols` and the label warm's.
+    ///
+    /// `tile_units_per_px` converts `symbol-spacing` from pixels into the
+    /// tile's own 0..4096 space and so depends on how far the bake zoom is
+    /// above the tile's own -- `MapView::symbol_plan_for` computes it
+    /// exactly this way.
+    fn bake_symbol_plan(style: &Style, tile: TileId, decoded: &DecodedTile, display_zoom: u8, tile_zoom: u8) -> crate::style::SymbolPlan {
+        crate::style::match_tile_symbols(
+            decoded,
+            style,
+            display_zoom,
+            crate::symbol_line::tile_units_per_px(
+                crate::symbol_line::symbol_spacing_zoom(display_zoom, tile_zoom, tile.z),
+                tile.z,
+            ),
+        )
+    }
+
+    /// The label warm's tiles and symbol plans for the bucket `target`
+    /// (`symbol_pass::LabelWarm`): the flat cover at `target`, each tile's
+    /// plan from its GPU tile when baked at `target`, else from
+    /// `warm_symbols`, with at most one plan baked here a frame. A tile not
+    /// decoded yet is left out, and a tile already warm too. Below the
+    /// source's ceiling the next-zoom prefetch ([`Self::next_zoom_cover`])
+    /// bakes the bucket's tiles ahead, so their plans come from `gpu_tiles`;
+    /// above it the cover keeps its tiles and the plan is baked here.
+    fn warm_label_plans(&mut self, target: u8) -> Vec<(TileId, Rc<crate::style::SymbolPlan>)> {
+        let mut warm_camera = *self.camera_control.camera();
+        // Zooming out, the crossing frame is just below `target + 1`, not
+        // at `target` (`symbol_pass::label_warm_zoom`).
+        warm_camera.zoom = crate::symbol_pass::label_warm_zoom(target, warm_camera.zoom);
+        let tile_zoom = target.min(source_max_zoom());
+        let request = crate::render::frame_plan::building_cover_request(&self.style.layers, warm_camera.zoom, tile_zoom);
+        let tiles = crate::render::cover_plan::flat_cover(&warm_camera, request).tiles;
+        self.warm_symbols.retain(|_, warm| warm.zoom == target);
+        let mut baked = false;
+        let mut plans = Vec::new();
+        for tile in tiles {
+            if self.label_warm.is_done(&tile) {
                 continue;
             }
-            done += 1;
-            match kind {
-                TileKind::Vector => {
-                    self.inflight.remove(&tile);
-                    if is_prefetch {
-                        self.metrics.bytes_prefetch += bytes.len() as u64;
-                    } else {
-                        self.metrics.bytes_cover += bytes.len() as u64;
-                    }
-                    match crate::mvt::decode(bytes) {
-                        Ok(decoded) => {
-                            self.startup.mark_once("first tile decoded");
-                            self.retries.on_settled(tile);
-                            self.decoded.insert(tile, Rc::new(decoded));
-                        }
-                        // Usually a body cut off mid-transfer: retried.
-                        Err(err) => {
-                            let delay = self.retries.on_failure(tile, now_ms(), None);
-                            log(&format!("decode {tile:?} failed, retry in {:.1} s: {err:#}", delay / 1000.0));
-                        }
-                    }
-                }
-                TileKind::Raster => {
-                    self.raster_inflight.remove(&tile);
-                    match crate::raster::decode_tile_at(&bytes, self.raster_config.tile_size, tile) {
-                        Ok(image) => {
-                            self.raster_retries.on_settled(tile);
-                            self.raster_decoded.insert(tile, Rc::new(image));
-                        }
-                        Err(err) => {
-                            // Never logs the URL or the bytes -- a tile URL
-                            // can carry an access token, and `decode_tile`'s
-                            // own error already omits both. See `src/raster.rs`.
-                            // Retried, like the vector decode: usually a
-                            // truncated body.
-                            let delay = self.raster_retries.on_failure(tile, now_ms(), None);
-                            log(&format!("imagery {tile:?} decode failed, retry in {:.1} s: {err:#}", delay / 1000.0));
-                        }
-                    }
+            if let Some(gpu) = self.gpu_tiles.get(&tile).filter(|gpu| gpu.baked_zoom == target) {
+                plans.push((tile, gpu.symbols.clone()));
+                continue;
+            }
+            let Some(decoded) = self.decoded.get(&tile).cloned() else { continue };
+            if let Some(warm) = self.warm_symbols.get(&tile) {
+                if Rc::ptr_eq(&warm.style, &self.style) && Rc::ptr_eq(&warm.decoded, &decoded) {
+                    plans.push((tile, warm.plan.clone()));
+                    continue;
                 }
             }
+            if baked {
+                continue;
+            }
+            baked = true;
+            let plan = Rc::new(Self::bake_symbol_plan(&self.style, tile, &decoded, target, tile_zoom));
+            self.warm_symbols.insert(
+                tile,
+                WarmSymbols { zoom: target, style: self.style.clone(), decoded, plan: plan.clone() },
+            );
+            plans.push((tile, plan));
         }
-        done > 0
+        plans
+    }
+
+    /// The label warm of this frame (`symbol_pass::LabelWarm`), after the
+    /// draw: while the camera zooms toward the next bucket, that bucket's
+    /// labels shaped for what is left of `symbol_pass::LABEL_WARM_FRAME`
+    /// since `frame_started`. Not on the globe.
+    fn warm_labels(&mut self, frame_started: f64) {
+        let camera = *self.camera_control.camera();
+        let globe = crate::render::globe::GlobeAnchors::new(&crate::render::globe::globe_frame(&camera)).is_globe();
+        let target = self.label_warm.target(camera.zoom, self.labels.is_some() && !globe);
+        let plans = match target {
+            Some(target) => self.warm_label_plans(target),
+            None => Vec::new(),
+        };
+        let Some(labels) = self.labels.as_mut() else { return };
+        let mut at_target = camera;
+        if let Some(target) = target {
+            at_target.zoom = crate::symbol_pass::label_warm_zoom(target, camera.zoom);
+        }
+        let elapsed = std::time::Duration::from_secs_f64(((now_ms() - frame_started) / 1e3).max(0.0));
+        self.label_warm.run(
+            target,
+            &at_target,
+            self.dpr,
+            plans.iter().map(|(tile, plan)| (*tile, &**plan)),
+            &mut labels.font_system,
+            &mut labels.shape_cache,
+            crate::symbol_pass::label_warm_budget_in(elapsed, self.frame_interval.interval()),
+        );
+        // A warm that ended keeps only the plans the bakes after the
+        // crossing will still take (this bucket's, for a decoded tile not
+        // baked yet); the rest would hold their tiles and the old style.
+        if !self.label_warm.is_active() && !self.warm_symbols.is_empty() {
+            let display_zoom = self.display_zoom();
+            let (style, decoded, gpu_tiles) = (&self.style, &self.decoded, &self.gpu_tiles);
+            self.warm_symbols.retain(|tile, warm| {
+                warm.zoom == display_zoom
+                    && Rc::ptr_eq(&warm.style, style)
+                    && decoded.get(tile).is_some_and(|d| Rc::ptr_eq(d, &warm.decoded))
+                    && !gpu_tiles.get(tile).is_some_and(|gpu| gpu.baked_zoom == display_zoom)
+            });
+        }
     }
 
     /// Bakes tiles in strict priority order until `budget_ms` of tessellation
@@ -3607,7 +4106,7 @@ impl MapApp {
     /// (`update_renderables.hpp:117-128`) exists so that a stand-in request
     /// never competes with the tile the user is actually waiting for. Our
     /// scarce resource is not bandwidth, it is the 7-26 ms of `match_tile` +
-    /// `tessellate_plan` that `BAKE_BUDGET_MS_PER_FRAME` rations on the main
+    /// `tessellate_plan` that the frame's bake deadline rations on the main
     /// thread -- there is no worker to hand it to. So the same idea applies to
     /// the bake budget instead:
     ///
@@ -3621,11 +4120,19 @@ impl MapApp {
     /// Without (3) coming last, the coarse cover would steal bake slots from
     /// the tiles under the cursor and make the symptom worse -- which is what
     /// naive on-demand ancestor requests measured on native.
-    /// `budget_ms` is normally [`BAKE_BUDGET_MS_PER_FRAME`]. The hidden-tab
-    /// pump passes `f64::INFINITY`: the ration exists to keep a tessellation
+    /// `fp` is the frame's [`FramePoll`]. The hidden-tab pump passes
+    /// [`FramePoll::unbounded`]: the ration exists to keep a tessellation
     /// from overrunning a 16.7 ms frame, and a hidden tab has no frame to
     /// protect.
-    fn bake_some(&mut self, budget_ms: f64) -> bool {
+    ///
+    /// No panic is caught here, or anywhere in this shell: the release
+    /// profile is `panic = "abort"` (and `wasm32-unknown-unknown` cannot
+    /// unwind), so `std::panic::catch_unwind` would catch nothing. A bake
+    /// that panics ends the page instead of looping; native's pool rebake
+    /// has the catch and the retry limit (`MapView::rebake_failures`)
+    /// because its pool unwinds. Do not add a recovery path that relies on
+    /// unwinding.
+    fn bake_some(&mut self, fp: &FramePoll) -> bool {
         let display_zoom = self.display_zoom();
         let cover = self.cover();
         let coarse = self.prefetch_cover();
@@ -3637,7 +4144,7 @@ impl MapApp {
         // the camera was the LAST thing baked. `cover()`'s draw list itself
         // is untouched -- `bake_order` only reorders which of its tiles get
         // a bake slot this frame.
-        let todo: Vec<(TileId, bool)> = crate::render::cover_plan::bake_order(
+        let mut todo: Vec<(TileId, bool)> = crate::render::cover_plan::bake_order(
             &cover,
             &coarse,
             |t| self.gpu_tiles.get(&t).map(|g| g.baked_zoom),
@@ -3645,132 +4152,379 @@ impl MapApp {
             display_zoom,
             camera,
         );
+        // Last, the next zoom's cover, at its own zoom: the frames before a
+        // crossing would otherwise bake nothing, and the crossing would find
+        // every tile of the new zoom missing.
+        // Nearest first, once: the bake takes them in this order, and the
+        // eviction drops the farthest from the back
+        // (`render::cover_plan::gpu_tiles_to_evict`).
+        let next_zoom = crate::render::cover_plan::nearest_first(&self.next_zoom_cover(cover.len()), camera);
+        // A new mesh only while the tiles the eviction keeps (cover,
+        // retained, next zoom) leave a slot under `MAX_GPU_TILES`: past it
+        // the eviction drops next-zoom tiles first, and baking one only to
+        // evict it again would loop. Stale tiles do not take a slot: the
+        // eviction drops them once a new mesh puts `gpu_tiles` over the cap
+        // (gating on `gpu_tiles.len()` stalled the prefetch after a pan).
+        // A tile whose bake is in progress or parked keeps its slot first,
+        // so its progress is not dropped for a nearer tile.
+        let mut room = crate::render::cover_plan::next_zoom_room(
+            self.gpu_tiles.keys().copied(),
+            MAX_GPU_TILES,
+            &cover,
+            &self.retained,
+            &next_zoom,
+        );
+        let started = |t: TileId| {
+            self.bake_job.as_ref().is_some_and(|j| j.tile == t) || self.parked_bakes.any(|j| j.tile == t)
+        };
+        let mut wanted: Vec<TileId> = next_zoom
+            .iter()
+            .copied()
+            .filter(|&t| {
+                self.gpu_tiles.get(&t).map(|g| g.baked_zoom) != Some(self.bake_zoom(t))
+                    && self.decoded.contains_key(&t)
+                    && !todo.iter().any(|&(u, _)| u == t)
+            })
+            .collect();
+        // Stable: nearest first within each class.
+        wanted.sort_by_key(|&t| !started(t));
+        for t in wanted {
+            if self.gpu_tiles.contains_key(&t) {
+                todo.push((t, true));
+            } else if room > 0 {
+                room -= 1;
+                todo.push((t, true));
+            }
+        }
+        // The bake in progress, kept only while it is still wanted
+        // (`Self::bake_job_wanted`). A prefetch bake gives way to a cover
+        // tile: it is parked with its progress (`parked_bakes`, bounded) and
+        // resumed when its tile's turn comes, not dropped. A parked bake
+        // goes only when its tile is no longer wanted.
+        let mut parked = std::mem::replace(&mut self.parked_bakes, crate::render::bake_clock::Parked::new(MAX_PARKED_BAKES));
+        parked.retain(|job| self.bake_job_wanted(job, &todo).is_some());
+        self.parked_bakes = parked;
+        if let Some(job) = self.bake_job.take() {
+            let wanted = self.bake_job_wanted(&job, &todo);
+            let cover_waiting = todo.first().is_some_and(|&(t, is_prefetch)| !is_prefetch && t != job.tile);
+            match wanted {
+                Some(true) if cover_waiting => self.parked_bakes.park(job),
+                Some(_) => self.bake_job = Some(job),
+                None => {}
+            }
+        }
         if todo.is_empty() {
             // Still evict: stale tiles used to pile into `decoded` on frames
             // with nothing to bake, and the cap below never ran for them.
-            self.evict_discard_pile(cover);
+            self.evict_discard_pile(cover, &next_zoom);
             return false;
         }
         self.startup.mark_once("first bake starts");
         let frame_started = now_ms();
-        for (index, (tile, is_prefetch)) in todo.into_iter().enumerate() {
-            // Checked BEFORE the tile rather than after it, and never for the
-            // first one. A tile whose own cost exceeds the whole budget would
-            // otherwise never be baked at all, and the priority order puts
-            // exactly the tile the user is waiting for at index 0.
-            if index > 0 && now_ms() - frame_started >= budget_ms {
+        // The deadline is polled between UNITS of a bake (a style match, an
+        // op, an extrusion feature, a chunk of the split, the upload), never
+        // before the first unit of this call: a tile is baked over as many
+        // frames as it needs. A unit starts only if its stage's recent
+        // largest unit and this frame's expected draw still fit in the
+        // display interval (`FramePoll::stop_before`). Each poll also closes
+        // a unit, for the margins and `TickSample::bake_unit_ms`.
+        fp.timer.start(UnitKind::Match, frame_started);
+        // An install changes what the label pass lays out in this frame's
+        // draw (2-5 ms more, 10-14 ms for the first tile of a new zoom
+        // bucket): after one the frame plans for that draw, and a second
+        // install needs room for it (`FramePoll::may_install`).
+        // The bake carried over from last frame is in `todo` too.
+        let resumed = self.bake_job.as_ref().map(|j| j.tile);
+        let mut todo = todo.into_iter();
+        let mut ran = false;
+        loop {
+            if self.bake_job.is_none() {
+                if ran && fp.stop_before(UnitKind::Match) {
+                    break;
+                }
+                let Some((tile, is_prefetch)) = todo.by_ref().find(|&(t, _)| Some(t) != resumed) else {
+                    break;
+                };
+                if let Some(mut job) = self.parked_bakes.take(|job| job.tile == tile) {
+                    // Wanted (checked above), so at this zoom and style.
+                    job.is_prefetch = is_prefetch;
+                    self.metrics.bakes_resumed += 1;
+                    self.bake_job = Some(job);
+                } else {
+                    let zoom = self.bake_zoom(tile);
+                    self.bake_job = Some(BakeJob::new(
+                        tile,
+                        is_prefetch,
+                        zoom,
+                        zoom.min(source_max_zoom()),
+                        self.decoded[&tile].clone(),
+                        self.style.clone(),
+                    ));
+                }
+            }
+            let finished = self.step_bake(fp, &mut ran);
+            if !finished {
+                // Out of time mid-tile: the rest is next frame's.
                 break;
             }
-            if is_prefetch {
-                self.metrics.bakes_prefetch += 1;
-            } else {
-                self.metrics.bakes_cover += 1;
-            }
-            let decoded = self.decoded[&tile].clone();
-            // The engine, in two calls. Exactly what `MapView::bake_tile` runs
-            // on a tokio worker -- here it runs on the frame, because a
-            // browser main thread has no worker to hand it to.
-            //
-            // Timed, because these two lines ARE the frame budget this
-            // function rations, and the ration was chosen against an estimate
-            // rather than a measurement. `performance.now()` is coarsened to
-            // 100 us by cross-origin isolation rules, which is well under the
-            // per-tile cost and irrelevant to a sum over twenty of them.
-            let bake_started = now_ms();
-            let plan = crate::style::match_tile(&decoded, &self.style, display_zoom);
-            // `Subdivision::for_tile`, exactly as `MapView::bake_tile` does
-            // (`map_view.rs:1772` and its five siblings). Bake-time, so it
-            // has to be decided here even on a frame whose camera is above
-            // the globe band: the mesh outlives the zoom it was cut at, and
-            // an un-subdivided one cannot be repaired by the vertex shader.
-            // `Subdivision::for_tile` is also what closes the poles, which
-            // is geometry no flat tile carries at all.
-            let mesh = crate::render::tessellate_plan(
-                &plan,
-                4096,
-                crate::render::mesh::COORD_SCALE,
-                crate::render::subdivide::Subdivision::for_tile(tile),
-            );
-            // The symbol half of the same bake, and charged to the same
-            // budget: `match_tile_symbols` walks the same layers over the
-            // same features, and a `symbol-placement: line` layer walks the
-            // geometry again to space its anchors. Leaving it out of the
-            // timing would make the budget this function rations describe a
-            // frame it no longer measures.
-            //
-            // `tile_units_per_px` converts `symbol-spacing` from pixels into
-            // the tile's own 0..4096 space and so depends on how far the
-            // bake zoom is above the tile's own -- `MapView::symbol_plan_for`
-            // computes it exactly this way.
-            let symbols = Rc::new(crate::style::match_tile_symbols(
-                &decoded,
-                &self.style,
-                display_zoom,
-                crate::symbol_line::tile_units_per_px(
-                    crate::symbol_line::symbol_spacing_zoom(display_zoom, self.tile_zoom(), tile.z),
-                    tile.z,
-                ),
-            ));
-            // The buildings, from the same plan and charged to the same
-            // budget: `MapView::bake_tile`'s `tessellate_extrusions`, and
-            // the upload beside the flat buffers below.
-            let extrusion_mesh = crate::render::extrusion::tessellate_extrusions(&plan);
-            let bake_cost = now_ms() - bake_started;
-            self.metrics.bake_ms += bake_cost;
-            self.metrics.bake_ms_max = self.metrics.bake_ms_max.max(bake_cost);
-
-            let extrusion = self.pipeline.create_extrusion_buffers(&self.ctx, &extrusion_mesh);
-            match self.gpu_tiles.remove(&tile) {
-                // Re-bake at a new zoom: the uniform and bind group are still
-                // good, and `install_mesh` grows the buffers only if it must.
-                Some(existing) => {
-                    let buffers =
-                        self.pipeline.install_basemap_mesh(&self.ctx, Some(existing.buffers), &mesh);
-                    self.gpu_tiles.insert(
-                        tile,
-                        GpuTile {
-                            baked_zoom: display_zoom,
-                            buffers,
-                            model_buffer: existing.model_buffer,
-                            model_bind_group: existing.model_bind_group,
-                            symbols,
-                            extrusion,
-                        },
-                    );
-                }
-                None => {
-                    let (model_buffer, model_bind_group) = self.pipeline.create_model_bind_group(
-                        &self.ctx,
-                        glam::Mat4::IDENTITY.to_cols_array_2d(),
-                        0.0,
-                        1.0,
-                        // A placeholder, like the IDENTITY matrix above it:
-                        // `draw` rewrites this whole uniform through
-                        // `write_model_uniform` before the tile is ever
-                        // drawn. `FLAT` rather than a real upload because
-                        // there is no frame here to build one from -- this
-                        // runs in the bake loop, not the draw loop. Same
-                        // choice as `map_view.rs:15238`.
-                        crate::render::GlobeParams::FLAT,
-                    );
-                    let buffers = self.pipeline.create_basemap_tile_buffers(&self.ctx, &mesh);
-                    self.gpu_tiles.insert(
-                        tile,
-                        GpuTile { baked_zoom: display_zoom, buffers, model_buffer, model_bind_group, symbols, extrusion },
-                    );
-                }
-            }
         }
+        let units = fp.finish();
+        for kind in [UnitKind::Match, UnitKind::Tessellate, UnitKind::Symbols, UnitKind::Extrude, UnitKind::Split, UnitKind::Upload] {
+            self.bake_clock.record_unit(kind, units[kind as usize]);
+        }
+        self.tick.bake_unit_ms = self.tick.bake_unit_ms.max(fp.timer.unit_max() as f32);
 
         self.metrics.bake_ms_frame_max =
             self.metrics.bake_ms_frame_max.max(now_ms() - frame_started);
-        self.evict_discard_pile(cover);
+        self.evict_discard_pile(cover, &next_zoom);
         true
     }
 
+    /// Whether `job` is still wanted, and as a prefetch or not: its tile is
+    /// in `todo` (it still needs a bake), the style is the one it started
+    /// under, and its zoom is the tile's bake zoom -- unless the tile has
+    /// no mesh at all, where a bucket-behind mesh still fills a hole (and
+    /// is re-baked after, as any bucket-behind tile is).
+    fn bake_job_wanted(&self, job: &BakeJob, todo: &[(TileId, bool)]) -> Option<bool> {
+        let wanted = todo.iter().find(|(t, _)| *t == job.tile).map(|&(_, is_prefetch)| is_prefetch)?;
+        (Rc::ptr_eq(&job.style, &self.style)
+            && (job.zoom == self.bake_zoom(job.tile) || !self.gpu_tiles.contains_key(&job.tile)))
+        .then_some(wanted)
+    }
+
+    /// Runs the bake in progress ([`Self::bake_job`]) on, stage by stage,
+    /// until `poll` says the frame's budget is spent (polled between units,
+    /// and never before this frame's first unit: `ran`) or the tile is
+    /// installed. Returns whether it was installed. An install that is not
+    /// the frame's first unit waits unless `fp` has room for it
+    /// ([`FramePoll::may_install`]).
+    ///
+    /// The stages are the one-call bake's, in its order and on its inputs:
+    /// `match_tile` (as its two halves, `match_tile_static` and
+    /// `resolve_plan`), `tessellate_plan` (`PlanTessellation`, op by op),
+    /// `match_tile_symbols`, `tessellate_extrusions`
+    /// (`ExtrusionTessellation`, feature by feature), the GPU split
+    /// (`compact::SplitJob`, chunk by chunk) and the upload. So the tile's
+    /// buffers are the ones the one-call bake gives, byte for byte; only
+    /// WHEN they are installed moves. The tile's old mesh, if any, draws
+    /// until then -- `gpu_tiles` is not touched before the upload.
+    fn step_bake(&mut self, fp: &FramePoll, ran: &mut bool) -> bool {
+        let Some(mut job) = self.bake_job.take() else { return true };
+        let first_of_bucket = self.bucket_installs == 0;
+        let display_zoom_now = self.display_zoom();
+        // A next-zoom prefetch tile is not drawn until the crossing.
+        let draws = job.zoom <= display_zoom_now;
+        loop {
+            let next = match job.stage {
+                BakeStage::Match | BakeStage::Resolve(..) => UnitKind::Match,
+                BakeStage::Tessellate(..) => UnitKind::Tessellate,
+                BakeStage::Symbols(..) => UnitKind::Symbols,
+                BakeStage::Extrude(..) => UnitKind::Extrude,
+                BakeStage::Split(..) => UnitKind::Split,
+                BakeStage::Upload(..) | BakeStage::Taken => UnitKind::Upload,
+            };
+            let install_waits = *ran && next == UnitKind::Upload && !fp.may_install(draws, first_of_bucket);
+            if install_waits || (*ran && fp.stop_before(next)) {
+                self.bake_job = Some(job);
+                return false;
+            }
+            if !*ran {
+                fp.timer.rename(next);
+            }
+            // Inside a stage, the first unit is this frame's own, so the
+            // stage's own polls come after it.
+            *ran = true;
+            let started = now_ms();
+            let mut paused = false;
+            let mut installed = false;
+            let stage = std::mem::replace(&mut job.stage, BakeStage::Taken);
+            let tessellation = !matches!(stage, BakeStage::Split(..) | BakeStage::Upload(..));
+            let tick_field: &mut f32 = match stage {
+                BakeStage::Match => {
+                    let matched = crate::style::match_tile_static(&job.decoded, &job.style);
+                    job.stage = BakeStage::Resolve(matched);
+                    &mut self.tick.match_ms
+                }
+                BakeStage::Resolve(matched) => {
+                    let plan = crate::style::resolve_plan(&job.decoded, &job.style, &matched, job.zoom);
+                    // `Subdivision::for_tile`, exactly as `MapView::bake_tile`
+                    // does: bake-time, so it is decided here even on a frame
+                    // whose camera is above the globe band -- the mesh
+                    // outlives the zoom it was cut at, and `for_tile` is
+                    // also what closes the poles.
+                    let tess = crate::render::PlanTessellation::new(
+                        &plan,
+                        4096,
+                        crate::render::mesh::COORD_SCALE,
+                        crate::render::subdivide::Subdivision::for_tile(job.tile),
+                    );
+                    job.stage = BakeStage::Tessellate(plan, tess);
+                    &mut self.tick.match_ms
+                }
+                BakeStage::Tessellate(plan, mut tess) => {
+                    if tess.step(&plan, &|| fp.stop_before(UnitKind::Tessellate)) {
+                        let (mesh, _spans) = tess.finish();
+                        job.stage = BakeStage::Symbols(plan, mesh);
+                    } else {
+                        job.stage = BakeStage::Tessellate(plan, tess);
+                        paused = true;
+                    }
+                    &mut self.tick.tess_ms
+                }
+                BakeStage::Symbols(plan, mesh) => {
+                    // The symbol half of the same bake, charged to the same
+                    // budget. `tile_units_per_px` converts `symbol-spacing`
+                    // from pixels into the tile's own 0..4096 space, and
+                    // depends on how far the bake zoom is above the tile's
+                    // own, as in `MapView::symbol_plan_for`.
+                    // The label warm may have baked this very plan ahead
+                    // (`WarmSymbols`): same zoom, style and decoded tile.
+                    let warm = self.warm_symbols.remove(&job.tile).filter(|warm| {
+                        warm.zoom == job.zoom && Rc::ptr_eq(&warm.style, &job.style) && Rc::ptr_eq(&warm.decoded, &job.decoded)
+                    });
+                    let symbols = match warm {
+                        Some(warm) => warm.plan,
+                        None => Rc::new(Self::bake_symbol_plan(&job.style, job.tile, &job.decoded, job.zoom, job.tile_zoom)),
+                    };
+                    let extrusion = crate::render::extrusion::ExtrusionTessellation::new();
+                    job.stage = BakeStage::Extrude(plan, mesh, symbols, extrusion);
+                    &mut self.tick.symbols_ms
+                }
+                BakeStage::Extrude(plan, mesh, symbols, mut extrusion) => {
+                    // The buildings, `MapView::bake_tile`'s
+                    // `tessellate_extrusions`, feature by feature.
+                    if extrusion.step(&plan, &|| fp.stop_before(UnitKind::Extrude)) {
+                        let extrusion_mesh = extrusion.finish();
+                        // `install_basemap_mesh`'s split: none with the
+                        // compact bodies off.
+                        let split = crate::render::compact::basemap_compact_enabled().then(|| {
+                            crate::render::compact::SplitJob::new(crate::render::compact::basemap_compact_strokes_enabled())
+                        });
+                        job.stage = BakeStage::Split(mesh, symbols, extrusion_mesh, split);
+                    } else {
+                        job.stage = BakeStage::Extrude(plan, mesh, symbols, extrusion);
+                        paused = true;
+                    }
+                    &mut self.tick.extrusion_ms
+                }
+                BakeStage::Split(mesh, symbols, extrusion_mesh, Some(mut split)) => {
+                    match split.step(&mesh, &[], &[], &|| fp.stop_before(UnitKind::Split)) {
+                        // `None` out of a finished split installs the tile
+                        // unsplit, as `install_basemap_mesh` does.
+                        Some(done) => {
+                            job.stage = BakeStage::Upload(mesh, symbols, extrusion_mesh, done.map(|(split, _)| split));
+                        }
+                        None => {
+                            job.stage = BakeStage::Split(mesh, symbols, extrusion_mesh, Some(split));
+                            paused = true;
+                        }
+                    }
+                    &mut self.tick.split_ms
+                }
+                BakeStage::Split(mesh, symbols, extrusion_mesh, None) => {
+                    job.stage = BakeStage::Upload(mesh, symbols, extrusion_mesh, None);
+                    &mut self.tick.split_ms
+                }
+                BakeStage::Upload(mesh, symbols, extrusion_mesh, split) => {
+                    self.install_baked(&job, &mesh, symbols, &extrusion_mesh, split);
+                    installed = true;
+                    &mut self.tick.upload_ms
+                }
+                BakeStage::Taken => unreachable!("a stage is put back before the next"),
+            };
+            let spent = now_ms() - started;
+            *tick_field += spent as f32;
+            self.tick.bake_steps += 1;
+            if tessellation {
+                // `Metrics::bake_ms`: match + tessellation + symbols +
+                // extrusions, the one-call bake's timed part.
+                job.cpu_ms += spent;
+                self.metrics.bake_ms += spent;
+            }
+            if installed {
+                fp.installed(draws, first_of_bucket);
+                if draws {
+                    self.bucket_installs += 1;
+                }
+                self.tick.tiles_baked += 1;
+                if job.zoom > display_zoom_now {
+                    self.metrics.bakes_next_zoom += 1;
+                } else if job.is_prefetch {
+                    self.metrics.bakes_prefetch += 1;
+                } else {
+                    self.metrics.bakes_cover += 1;
+                }
+                self.metrics.bake_ms_max = self.metrics.bake_ms_max.max(job.cpu_ms);
+                return true;
+            }
+            if paused {
+                self.bake_job = Some(job);
+                return false;
+            }
+        }
+    }
+
+    /// The upload half of a bake: the tile's buffers (into the old ones
+    /// where they fit, which keeps the uniform and bind group of a re-bake)
+    /// and its symbols, replacing whatever the tile drew until now.
+    fn install_baked(
+        &mut self,
+        job: &BakeJob,
+        mesh: &crate::render::TileMesh,
+        symbols: Rc<crate::style::SymbolPlan>,
+        extrusion_mesh: &crate::render::extrusion::ExtrusionMesh,
+        split: Option<crate::render::compact::SplitTileMesh>,
+    ) {
+        let tile = job.tile;
+        let extrusion = self.pipeline.create_extrusion_buffers(&self.ctx, extrusion_mesh);
+        let install = |pipeline: &TilePipeline, ctx: &GpuContext, existing: Option<TileBuffers>| match split {
+            Some(split) => pipeline.install_split(ctx, existing, split),
+            None => pipeline.install_mesh(ctx, existing, mesh),
+        };
+        match self.gpu_tiles.remove(&tile) {
+            // Re-bake at a new zoom: the uniform and bind group are still
+            // good, and `install_mesh` grows the buffers only if it must.
+            Some(existing) => {
+                let buffers = install(&self.pipeline, &self.ctx, Some(existing.buffers));
+                self.gpu_tiles.insert(
+                    tile,
+                    GpuTile {
+                        baked_zoom: job.zoom,
+                        buffers,
+                        model_buffer: existing.model_buffer,
+                        model_bind_group: existing.model_bind_group,
+                        symbols,
+                        extrusion,
+                    },
+                );
+            }
+            None => {
+                let (model_buffer, model_bind_group) = self.pipeline.create_model_bind_group(
+                    &self.ctx,
+                    glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    0.0,
+                    1.0,
+                    // A placeholder, like the IDENTITY matrix above it:
+                    // `draw` rewrites this whole uniform through
+                    // `write_model_uniform` before the tile is ever drawn.
+                    // `FLAT` rather than a real upload because there is no
+                    // frame here to build one from -- this runs in the bake
+                    // loop, not the draw loop. Same choice as `map_view.rs`.
+                    crate::render::GlobeParams::FLAT,
+                );
+                let buffers = install(&self.pipeline, &self.ctx, None);
+                self.gpu_tiles.insert(
+                    tile,
+                    GpuTile { baked_zoom: job.zoom, buffers, model_buffer, model_bind_group, symbols, extrusion },
+                );
+            }
+        }
+    }
+
     /// Eviction for [`Self::bake_some`], run on every call whether or not
-    /// anything was baked.
-    fn evict_discard_pile(&mut self, cover: Vec<TileId>) {
+    /// anything was baked. `next_zoom` is nearest first
+    /// (`render::cover_plan::nearest_first`): the farthest go first.
+    fn evict_discard_pile(&mut self, cover: Vec<TileId>, next_zoom: &[TileId]) {
 
         // Eviction, bounded by the DISCARD PILE and never reaching the
         // retained set.
@@ -3783,11 +4537,25 @@ impl MapApp {
         // every stand-in chosen, every ancestor walked toward one, and the
         // coarse cover. Under `Mode::Baseline`/`StaleSelf` that set is just
         // the cover, so the old behaviour is preserved exactly.
+        //
+        // The meshes: past `MAX_GPU_TILES`, everything outside that set goes,
+        // and then the next zoom's prefetch tiles, farthest first, until the
+        // cap holds (`render::cover_plan::gpu_tiles_to_evict`). The cover
+        // and the retained set are never evicted here.
+        for t in crate::render::cover_plan::gpu_tiles_to_evict(
+            self.gpu_tiles.keys().copied(),
+            MAX_GPU_TILES,
+            &cover,
+            &self.retained,
+            next_zoom,
+        ) {
+            self.gpu_tiles.remove(&t);
+        }
         let mut keep: HashSet<TileId> = cover.into_iter().collect();
         keep.extend(self.retained.iter().copied());
-        if self.gpu_tiles.len() > MAX_GPU_TILES {
-            self.gpu_tiles.retain(|t, _| keep.contains(t));
-        }
+        // The next zoom's cover too, or its decoded tiles could be dropped
+        // between their decode and their bake.
+        keep.extend(next_zoom.iter().copied());
         // AND THE DECODED TILES, which nothing bounded until now.
         //
         // `MAX_GPU_TILES` bounds the meshes. `self.decoded` -- the `mvt`
@@ -4130,9 +4898,10 @@ impl MapApp {
             };
             census.overlay_symbols = crate::symbol_pass::collect_overlay_candidates(
                 &overlay_frame,
+                // No source tag: this shell fades by hash alone, ignoring tags.
                 symbol_sources
                     .iter()
-                    .flat_map(|(base, features)| features.iter().map(move |f| ((base + f.index) as f32, f))),
+                    .flat_map(|(base, features)| features.iter().map(move |f| ((base + f.index) as f32, 0, f))),
                 &mut labels.font_system,
                 &mut labels.shape_cache,
                 &mut candidates,
@@ -4165,7 +4934,9 @@ impl MapApp {
         // doc comment for the defect it replaces.
         let crate::render::label_plan::LabelDrawPlan {
             mut icon_instances,
+            icon_fade_tags: _,
             mut symbol_text,
+            text_fade_tags: _,
             mut glyph_instances,
             symbols_placed,
             overlay_sort_keys: _,
@@ -4175,7 +4946,7 @@ impl MapApp {
         // See `Labels::texts`: off unless an instrument asked for it.
         if LABEL_TEXT_DUMP.with(|f| f.get()) {
             labels.texts.clear();
-            labels.texts.extend(symbol_text.iter().map(|((key, ..), _)| key.0.clone()));
+            labels.texts.extend(symbol_text.iter().map(|((key, ..), _)| key.0.to_string()));
         }
 
         // New glyph rasters for glyphon, under a per-frame allowance -- see
@@ -4235,31 +5006,22 @@ impl MapApp {
         // sample it, and every quad's texel UVs have to be divided by the
         // size that upload establishes.
         //
-        // Gated on `self.icons`, not on `labels`: `IconPipeline` is the one
-        // pipeline both atlases draw through (see `render_batches`' own doc
-        // comment), and on this page -- as on native -- it does not exist
-        // until a sprite sheet has been set, because that is the only place
-        // either build constructs one. A page with fonts but no sprites yet
-        // draws no line-placed labels either, for one frame, same as native.
+        // `IconPipeline` is the one pipeline both atlases draw through (see
+        // `render_batches`' own doc comment). It is built here on the first
+        // frame with line-placed glyphs if the sprite sheet has not built it
+        // yet: until 2026-11-19 it came only with the sheet, so every road
+        // name waited for the sheet's fetch (engine-perf issue 03).
         if !glyph_instances.is_empty() {
-            if let Some(icons) = self.icons.as_ref() {
-                let generation = labels.glyph_atlas.generation();
-                if labels.glyph_atlas_bind_group.is_none()
-                    || labels.glyph_atlas_generation != Some(generation)
-                {
-                    labels.glyph_atlas_bind_group =
-                        Some(icons.pipeline.upload_atlas(&self.ctx, labels.glyph_atlas.rgba()));
-                    labels.glyph_atlas_generation = Some(generation);
-                }
+            let ctx = &self.ctx;
+            let format = self.render_format;
+            let pipeline = self.icon_pipeline.get_or_insert_with(|| IconPipeline::new(ctx, format));
+            let generation = labels.glyph_atlas.generation();
+            if labels.glyph_atlas_bind_group.is_none() || labels.glyph_atlas_generation != Some(generation) {
+                labels.glyph_atlas_bind_group = Some(pipeline.upload_atlas(ctx, labels.glyph_atlas.rgba()));
+                labels.glyph_atlas_generation = Some(generation);
             }
             let (_, atlas_width, atlas_height) = labels.glyph_atlas.image();
             crate::symbol_pass::normalise_glyph_uvs(&mut glyph_instances, atlas_width, atlas_height);
-            // No sprite sheet yet, so no `IconPipeline` and nothing to
-            // sample: drop the quads rather than draw them against no bind
-            // group at all.
-            if labels.glyph_atlas_bind_group.is_none() {
-                glyph_instances.clear();
-            }
         }
 
         // Text is PREPARED before the pass opens, because `prepare` can fail
@@ -4270,23 +5032,37 @@ impl MapApp {
         let text_prepared = if symbol_text.is_empty() {
             false
         } else {
-            let areas = crate::symbol_pass::text_areas(
-                &symbol_text,
-                &labels.shape_cache,
-                physical_width,
-                physical_height,
-            );
-            census.text_areas = areas.len();
-            match labels.renderer.prepare(
+            match crate::symbol_pass::prepare_label_text(
+                &mut labels.renderer,
                 &self.ctx.device,
                 &self.ctx.queue,
                 &mut labels.font_system,
                 &mut labels.atlas,
                 &labels.viewport,
-                areas,
                 &mut labels.swash_cache,
+                &symbol_text,
+                &labels.shape_cache,
+                physical_width,
+                physical_height,
+                &|| {
+                    glyphon::TextAtlas::with_color_mode(
+                        &self.ctx.device,
+                        &self.ctx.queue,
+                        &labels.cache,
+                        self.render_format,
+                        glyphon::ColorMode::Web,
+                    )
+                },
+                None,
+                Some(crate::symbol_pass::HALO_RASTERS_PER_FRAME),
             ) {
-                Ok(()) => {
+                Ok(areas) => {
+                    census.text_areas = areas;
+                    // A halo the raster allowance put off: draw another
+                    // frame until it is rastered.
+                    if crate::symbol_pass::halo_rasters_deferred(&labels.shape_cache) > 0 {
+                        self.needs_redraw = true;
+                    }
                     // What this frame's `text_glyph_budget.admit` let through
                     // really did land in the atlas -- `[FROM NATIVE]`.
                     self.text_glyph_budget.confirm();
@@ -4348,29 +5124,31 @@ impl MapApp {
             // sits over a road arrow rather than under it, matching the
             // order `glyphon`-drawn labels have always had against icons.
             if !icon_instances.is_empty() || !glyph_instances.is_empty() {
-                if let Some(icons) = self.icons.as_mut() {
+                if let Some(pipeline) = self.icon_pipeline.as_mut() {
                     let icon_started = now_ms();
                     let mut batches: Vec<(&wgpu::BindGroup, &[IconInstance])> = Vec::new();
-                    if !icon_instances.is_empty() {
-                        batches.push((&icons.bind_group, &icon_instances));
+                    // `icon_instances` is empty while `self.icons` is `None`:
+                    // `icon_atlas_size` is `(0, 0)` then, and the pass skips
+                    // every icon.
+                    if let Some(icons) = self.icons.as_ref() {
+                        if !icon_instances.is_empty() {
+                            batches.push((&icons.bind_group, &icon_instances));
+                        }
                     }
                     if let Some(glyph_atlas) = labels.glyph_atlas_bind_group.as_ref() {
                         if !glyph_instances.is_empty() {
                             batches.push((glyph_atlas, &glyph_instances));
+                            self.startup.mark_once("first line label");
                         }
                     }
-                    icons.pipeline.render_batches(
-                        &self.ctx,
-                        &mut pass,
-                        &batches,
-                        physical_width,
-                        physical_height,
-                    );
-                    icons.draw_ms = now_ms() - icon_started;
-                    icons.draw_ms_max = icons.draw_ms_max.max(icons.draw_ms);
-                    icons.draw_ms_sum += icons.draw_ms;
-                    icons.draw_frames += 1;
-                    icons.drawn = icon_instances.len();
+                    pipeline.render_batches(&self.ctx, &mut pass, &batches, physical_width, physical_height);
+                    if let Some(icons) = self.icons.as_mut() {
+                        icons.draw_ms = now_ms() - icon_started;
+                        icons.draw_ms_max = icons.draw_ms_max.max(icons.draw_ms);
+                        icons.draw_ms_sum += icons.draw_ms;
+                        icons.draw_frames += 1;
+                        icons.drawn = icon_instances.len();
+                    }
                 }
             }
             if text_prepared {
@@ -5945,7 +6723,7 @@ pub fn map_labels_json() -> String {
         format!(
             "{{\"features\":{},\"overlay_symbols\":{},\"candidates\":{},\"placed\":{},\"labels\":{},\
              \"text_areas\":{},\"shaped_total\":{},\"pass_ms\":{:.2},\"pass_ms_max\":{:.2},\
-             \"pass_frames\":{},\"pass_ms_mean\":{:.3},\"families\":{},\"texts\":[{}]}}",
+             \"pass_frames\":{},\"pass_ms_mean\":{:.3},\"families\":{},\"halo\":{},\"texts\":[{}]}}",
             c.features,
             c.overlay_symbols,
             c.candidates,
@@ -5960,6 +6738,7 @@ pub fn map_labels_json() -> String {
             serde_json::Value::Array(
                 labels.families.iter().cloned().map(serde_json::Value::String).collect()
             ),
+            labels.shape_cache.halo_stats_json(),
             texts.join(","),
         )
     })
@@ -6055,6 +6834,47 @@ pub fn map_frame_samples_json() -> String {
              \"icon_ms\":[{icon}],\"submit_ms\":[{submit}],\"drawn\":[{drawn}],\
              \"icons\":[{icons}],\"labels\":[{labels}]}}"
         )
+    })
+    .unwrap_or_else(|| "null".into())
+}
+
+/// Drains the [`TickSample`] ring as JSON: one array per field, oldest
+/// first. Every rAF tick, drawn or not.
+#[wasm_bindgen]
+pub fn map_tick_samples_json() -> String {
+    type Field = (&'static str, fn(&TickSample) -> f32);
+    const FIELDS: [Field; 20] = [
+        ("interval_ms", |s| s.interval_ms),
+        ("tick_ms", |s| s.tick_ms),
+        ("decode_ms", |s| s.decode_ms),
+        ("decode_unit_ms", |s| s.decode_unit_ms),
+        ("bake_ms", |s| s.bake_ms),
+        ("match_ms", |s| s.match_ms),
+        ("tess_ms", |s| s.tess_ms),
+        ("symbols_ms", |s| s.symbols_ms),
+        ("extrusion_ms", |s| s.extrusion_ms),
+        ("split_ms", |s| s.split_ms),
+        ("upload_ms", |s| s.upload_ms),
+        ("bake_unit_ms", |s| s.bake_unit_ms),
+        ("overlay_ms", |s| s.overlay_ms),
+        ("draw_ms", |s| s.draw_ms),
+        ("label_ms", |s| s.label_ms),
+        ("bake_steps", |s| f32::from(s.bake_steps)),
+        ("tiles_baked", |s| f32::from(s.tiles_baked)),
+        ("budget_ms", |s| s.budget_ms),
+        ("stand_ins", |s| f32::from(s.stand_ins)),
+        ("stale", |s| f32::from(s.stale)),
+    ];
+    with_app(|a| {
+        let samples: Vec<TickSample> = a.tick_samples.drain(..).collect();
+        let body: Vec<String> = FIELDS
+            .iter()
+            .map(|(name, f)| {
+                let col: Vec<String> = samples.iter().map(|s| format!("{:.3}", f(s))).collect();
+                format!("\"{name}\":[{}]", col.join(","))
+            })
+            .collect();
+        format!("{{\"n\":{},{}}}", samples.len(), body.join(","))
     })
     .unwrap_or_else(|| "null".into())
 }
@@ -6275,6 +7095,8 @@ pub async fn map_set_style(url: String) -> Result<(), JsValue> {
     let mut compiled = Some(compiled);
     with_app(|a| {
         a.style = Rc::new(compiled.take().expect("with_app runs its closure once"));
+        // Plans the label warm baked ahead hold the old style.
+        a.warm_symbols.clear();
         a.background = background;
         for gpu in a.gpu_tiles.values_mut() {
             gpu.baked_zoom = REBAKE_SENTINEL;
@@ -6415,6 +7237,10 @@ pub fn main() {
 async fn run() -> Result<(), JsValue> {
     let t0 = now_ms();
     let mut startup = Startup::default();
+    // The one-pass label halo (engine-perf issue 06) is the default.
+    // `?halo=copies` keeps the old offset copies for one release
+    // (deprecated); any other value, or none, draws the one-pass halo.
+    crate::symbol_pass::set_one_pass_halo(query_param("halo").is_none_or(|v| v != "copies"));
     // The first mark's delta is measured from zero, so it reports the ONE
     // stage this crate cannot instrument from the inside: the browser
     // fetching, compiling and instantiating the module.
@@ -6758,6 +7584,7 @@ async fn run() -> Result<(), JsValue> {
         pinch: None,
         rotate_samples: RotateSamples::default(),
         last_advance_ms: None,
+        frame_interval: Default::default(),
         dpr: backing_scale,
         dpr_seen: dpr,
         compass_shown_bearing: None,
@@ -6779,6 +7606,8 @@ async fn run() -> Result<(), JsValue> {
         space_look_pipeline: None,
         decoded: HashMap::new(),
         gpu_tiles: HashMap::new(),
+        label_warm: crate::symbol_pass::LabelWarm::default(),
+        warm_symbols: HashMap::new(),
         inflight: HashSet::new(),
         fetch_queue: crate::fetch_queue::FetchQueue::new(),
         arrived: Vec::new(),
@@ -6822,6 +7651,7 @@ async fn run() -> Result<(), JsValue> {
         voice_logged: None,
         // ...and by `load_sprites`, spawned beside it for the same reason.
         icons: None,
+        icon_pipeline: None,
         mode,
         frozen: false,
         trace: query_param("trace").filter(|v| v == "1").map(|_| {
@@ -6849,6 +7679,16 @@ async fn run() -> Result<(), JsValue> {
         frame_stamps: std::collections::VecDeque::new(),
         frame_samples: std::collections::VecDeque::new(),
         frame_samples_dropped: 0,
+        bake_zoom_seen: None,
+        bake_job: None,
+        parked_bakes: crate::render::bake_clock::Parked::new(MAX_PARKED_BAKES),
+        bake_clock: BakeClock::default(),
+        bucket_installs: 0,
+        bake_camera_seen: None,
+        tick_after: None,
+        decoding: None,
+        tick: TickSample::default(),
+        tick_samples: std::collections::VecDeque::new(),
         last_interval_ms: 0.0,
         first_draw_logged: false,
         full_cover_logged: false,
@@ -7528,8 +8368,9 @@ fn document_hidden() -> bool {
 /// is not a thing to lean on, and the pixels would be discarded anyway. The
 /// visible frame loop redraws on its first tick, off `needs_redraw`.
 ///
-/// It bakes with NO ration. `BAKE_BUDGET_MS_PER_FRAME` is 12 because a bake
-/// costs 7-26 ms and a frame is 16.7; a hidden tab has no frame to fill, and
+/// It bakes with NO ration. The frame loop's bake is held to a deadline in
+/// the display interval (`render::bake_clock`) because a bake costs 7-26 ms
+/// and a frame is 16.7; a hidden tab has no frame to fill, and
 /// rationing against ticks the browser clamps to one second apart would spend
 /// twenty seconds doing 150 ms of work. The work is bounded by the tile cover
 /// and terminates.
@@ -7574,8 +8415,8 @@ fn start_hidden_pump(app: &Rc<RefCell<MapApp>>) {
             app2.borrow_mut().startup.mark_once("hidden pump");
             MapApp::request_missing_tiles(&app2);
             let mut a = app2.borrow_mut();
-            a.decode_arrived(f64::INFINITY);
-            if a.bake_some(f64::INFINITY) {
+            a.decode_arrived(&FramePoll::unbounded());
+            if a.bake_some(&FramePoll::unbounded()) {
                 // So the first VISIBLE frame paints what the pump baked
                 // rather than waiting for the next thing to change.
                 a.needs_redraw = true;
@@ -7672,8 +8513,8 @@ fn install_visibility_handler(app: &Rc<RefCell<MapApp>>) -> Result<(), JsValue> 
     Ok(())
 }
 
-/// A plain `requestAnimationFrame` loop. It asks for tiles, spends at most
-/// `BAKE_BUDGET_MS_PER_FRAME` tessellating, and redraws only when something
+/// A plain `requestAnimationFrame` loop. It asks for tiles, tessellates until
+/// the frame's bake deadline (`render::bake_clock`), and redraws only when something
 /// changed -- so a still map costs one comparison per frame rather than a
 /// full pass.
 ///
@@ -7700,10 +8541,12 @@ fn start_frame_loop(app: &Rc<RefCell<MapApp>>) {
             }
             return;
         }
+        let tick_started = now_ms();
         {
             let mut a = app.borrow_mut();
             let now = now_ms();
             a.record_frame_stamp(now);
+            a.tick = TickSample { interval_ms: a.last_interval_ms, ..TickSample::default() };
             a.startup.mark_once("first frame");
             // `devicePixelRatio` is polled rather than listened for. It is a
             // plain number, so reading it forces no layout -- unlike the CSS
@@ -7772,16 +8615,40 @@ fn start_frame_loop(app: &Rc<RefCell<MapApp>>) {
             // Not for a wake -- this loop ticks regardless -- but so the
             // tables forget long-unwanted tiles and stay bounded.
             let now = now_ms();
+            a.frame_interval.tick(crate::timing::Instant::now());
             a.retries.park_overdue(now);
             a.raster_retries.park_overdue(now);
+            // One deadline for the decode and the bake
+            // (`render::bake_clock`): the display interval from this tick's
+            // start, less this frame's expected draw and the next unit's
+            // margin. The decode also keeps its own 4 ms cap, so a burst of
+            // arrivals cannot starve the bake of tiles already decoded.
+            let start_kind = a.frame_kind_at_start();
+            // Whether this frame's camera moved, BEFORE the deadline: the
+            // still-camera bonus must not reach the first frame of a move.
+            let camera = {
+                let c = a.camera_control.camera();
+                [c.center_lon, c.center_lat, c.zoom, f64::from(c.pitch), f64::from(c.bearing)]
+            };
+            let moved = a.bake_camera_seen.replace(camera) != Some(camera);
+            a.bake_clock.note_camera(moved);
+            let deadline = a.bake_clock.deadline(tick_started);
+            let max_installs = a.bake_clock.tuning.max_installs;
+            a.tick.budget_ms = (deadline.end_ms - now_ms()) as f32;
             let decode_started = now_ms();
-            if a.decode_arrived(DECODE_BUDGET_MS_PER_FRAME) {
+            let decode_poll = FramePoll::new(deadline, start_kind, DECODE_BUDGET_MS_PER_FRAME, max_installs, decode_started);
+            if a.decode_arrived(&decode_poll) {
                 a.needs_redraw = true;
             }
             let bake_started = now_ms();
-            let baked = a.bake_some(BAKE_BUDGET_MS_PER_FRAME);
-            let bake_ms = now_ms() - bake_started;
+            let bake_poll = FramePoll::new(deadline, start_kind, f64::INFINITY, max_installs, decode_started);
+            let baked = a.bake_some(&bake_poll);
+            let bake_ended = now_ms();
+            let frame_kind = bake_poll.after.get();
+            let bake_ms = bake_ended - bake_started;
             let decode_ms = bake_started - decode_started;
+            a.tick.decode_ms = decode_ms as f32;
+            a.tick.bake_ms = bake_ms as f32;
             // Planned AFTER the bake, so the counters describe the frame that
             // is about to be presented rather than the one before it. And
             // planned on EVERY frame, drawn or not: a still map with a hole in
@@ -7789,6 +8656,8 @@ fn start_frame_loop(app: &Rc<RefCell<MapApp>>) {
             // whenever `needs_redraw` is false would quietly undercount
             // exactly the frames the user complains about.
             let plan = a.plan_frame();
+            a.tick.stand_ins = plan.ancestor_stand_ins.min(u16::MAX as u32) as u16;
+            a.tick.stale = plan.stale.min(u16::MAX as u32) as u16;
             // Caller overlays: index builds, point views and tile bakes,
             // inline under their own share of the frame.
             {
@@ -7797,6 +8666,7 @@ fn start_frame_loop(app: &Rc<RefCell<MapApp>>) {
                 let update_started = now_ms();
                 let busy = a.overlays.update(a.camera_control.camera(), &plan.cover, budget);
                 let update_ms = now_ms() - update_started;
+                a.tick.overlay_ms = update_ms as f32;
                 if busy {
                     a.needs_redraw = true;
                 }
@@ -7819,6 +8689,9 @@ fn start_frame_loop(app: &Rc<RefCell<MapApp>>) {
             if drew {
                 a.needs_redraw = false;
                 a.draw(&plan);
+                a.tick.draw_ms = (now_ms() - draw_started) as f32;
+                a.tick.label_ms = a.frame_samples.back().map_or(0.0, |s| s.symbol_ms);
+                a.warm_labels(decode_started);
                 census_page::after_draw(&mut a);
                 a.sync_compass_dom();
                 a.sync_brand_mark_dom();
@@ -7827,13 +8700,37 @@ fn start_frame_loop(app: &Rc<RefCell<MapApp>>) {
                     a.startup.mark_once("first dots");
                     log(&format!("dots: first dots at {:.0} ms", now_ms()));
                 }
+            } else if a.label_warm.is_active() && a.label_warm.grace_left(crate::timing::Instant::now()).is_none() {
+                // A zoom that stopped draws no frame: the warm's grace
+                // ends here (`symbol_pass::LABEL_WARM_GRACE`) and lets go of
+                // its plans, and the next frame's trim of its labels.
+                a.warm_labels(now_ms());
+                a.needs_redraw = true;
             }
             if a.trace.is_some() {
                 let draw_ms = now_ms() - draw_started;
                 a.trace_line(&plan, drew, decode_ms, bake_ms, draw_ms);
             }
+            a.tick_after = Some((frame_kind, bake_ended, drew));
         }
         drive_dot_jobs(&app);
+        {
+            let mut a = app.borrow_mut();
+            let tick_ended = now_ms();
+            a.tick.tick_ms = (tick_ended - tick_started) as f32;
+            // The clock learns this frame: its interval, and its post-bake
+            // work (plan, overlays, draw, dots) by kind.
+            let interval = f64::from(a.last_interval_ms);
+            a.bake_clock.record_interval(interval);
+            if let Some((kind, bake_ended, drew)) = a.tick_after.take() {
+                a.bake_clock.end_frame(kind, drew.then_some(tick_ended - bake_ended));
+            }
+            let tick = a.tick;
+            if a.tick_samples.len() >= MAX_FRAME_SAMPLES {
+                a.tick_samples.pop_front();
+            }
+            a.tick_samples.push_back(tick);
+        }
         if let Some(cb) = holder2.borrow().as_ref() {
             let _ =
                 web_sys::window().unwrap().request_animation_frame(cb.as_ref().unchecked_ref());

@@ -522,7 +522,9 @@ impl WmsSource {
     }
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl TileSource for WmsSource {
     /// A tile outside the layer's extent is absent with no request. A
     /// `ServiceExceptionReport` answered with `200 OK` is an error carrying

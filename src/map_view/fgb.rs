@@ -70,6 +70,7 @@ pub(super) type FgbStreams = HashMap<String, FgbStream>;
 
 impl FgbInput {
     /// Reads whole (or `options.bbox`), blocking.
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(self, options: &FgbOptions) -> Result<FgbSource, FgbError> {
         match self {
             Self::Bytes(bytes) => FgbSource::from_bytes(&bytes, options),
@@ -151,19 +152,44 @@ impl MapView {
         let view_box = viewport_bbox(&camera, STREAM_GROW);
         cx.spawn(async move |entity, cx| {
             let max_features = options.stream_max_features;
-            let load = move || -> Result<Loaded, FgbError> {
-                let FgbInput::Url(url) = input else { return input.load(&options).map(Loaded::Whole) };
-                let mut remote = FgbRemote::open(&url, &options)?;
-                let large = remote.file_len().is_some_and(|len| len > options.stream_above_bytes);
-                if options.bbox.is_some() || !large || !remote.header().indexed() {
-                    return remote.read(options.bbox).map(Loaded::Whole);
+            // In a browser: no file system, and the remote file is read with
+            // the page's `fetch` (async range requests).
+            #[cfg(target_arch = "wasm32")]
+            let loaded = {
+                let _ = &runtime;
+                match input {
+                    FgbInput::Bytes(bytes) => FgbSource::from_bytes(&bytes, &options).map(Loaded::Whole)?,
+                    FgbInput::Path(_) => {
+                        return Err(FgbError::Io("a browser has no local files: pass the bytes or a URL".into()))
+                    }
+                    FgbInput::Url(url) => {
+                        let mut remote = FgbRemote::open(&url, &options).await?;
+                        let large = remote.file_len().is_some_and(|len| len > options.stream_above_bytes);
+                        if options.bbox.is_some() || !large || !remote.header().indexed() {
+                            Loaded::Whole(remote.read(options.bbox).await?)
+                        } else {
+                            let (first, stats) = remote.query(view_box, &HashSet::new()).await?;
+                            Loaded::Streamed { remote: Box::new(remote), first, stats }
+                        }
+                    }
                 }
-                let (first, stats) = remote.query(view_box, &HashSet::new())?;
-                Ok(Loaded::Streamed { remote: Box::new(remote), first, stats })
             };
-            let loaded = match &runtime {
-                Some(runtime) => runtime.spawn_blocking(load).await.map_err(|e| FgbError::Io(e.to_string()))??,
-                None => cx.background_executor().spawn(async move { load() }).await?,
+            #[cfg(not(target_arch = "wasm32"))]
+            let loaded = {
+                let load = move || -> Result<Loaded, FgbError> {
+                    let FgbInput::Url(url) = input else { return input.load(&options).map(Loaded::Whole) };
+                    let mut remote = FgbRemote::open(&url, &options)?;
+                    let large = remote.file_len().is_some_and(|len| len > options.stream_above_bytes);
+                    if options.bbox.is_some() || !large || !remote.header().indexed() {
+                        return remote.read(options.bbox).map(Loaded::Whole);
+                    }
+                    let (first, stats) = remote.query(view_box, &HashSet::new())?;
+                    Ok(Loaded::Streamed { remote: Box::new(remote), first, stats })
+                };
+                match &runtime {
+                    Some(runtime) => runtime.spawn_blocking(load).await.map_err(|e| FgbError::Io(e.to_string()))??,
+                    None => cx.background_executor().spawn(async move { load() }).await?,
+                }
             };
             let pushed = entity.update(cx, |view, cx| match loaded {
                 Loaded::Whole(fgb) => {
@@ -257,17 +283,30 @@ impl MapView {
             let name = name.clone();
             let runtime = runtime.clone();
             cx.spawn(async move |entity, cx| {
-                let query = move || {
+                // One query per stream is in flight (`in_flight`), so the
+                // lock held across the browser's fetch is never contended.
+                #[cfg(target_arch = "wasm32")]
+                #[allow(clippy::await_holding_lock)]
+                let (result, counters) = {
+                    let _ = &runtime;
                     let mut remote = remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let result = remote.query(view_box, &loaded);
+                    let result = remote.query(view_box, &loaded).await;
                     (result, remote.counters())
                 };
-                let (result, counters) = match &runtime {
-                    Some(runtime) => match runtime.spawn_blocking(query).await {
-                        Ok(done) => done,
-                        Err(e) => (Err(FgbError::Io(e.to_string())), (0, 0)),
-                    },
-                    None => cx.background_executor().spawn(async move { query() }).await,
+                #[cfg(not(target_arch = "wasm32"))]
+                let (result, counters) = {
+                    let query = move || {
+                        let mut remote = remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let result = remote.query(view_box, &loaded);
+                        (result, remote.counters())
+                    };
+                    match &runtime {
+                        Some(runtime) => match runtime.spawn_blocking(query).await {
+                            Ok(done) => done,
+                            Err(e) => (Err(FgbError::Io(e.to_string())), (0, 0)),
+                        },
+                        None => cx.background_executor().spawn(async move { query() }).await,
+                    }
                 };
                 let _ = entity.update(cx, |view, cx| view.land_fgb_query(&name, view_box, result, counters, cx));
             })

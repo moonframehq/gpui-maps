@@ -749,6 +749,24 @@ pub(crate) fn note_gpu_pass_nanos(tile_nanos: u64, symbol_nanos: Option<u64>) {
 /// total into a per-frame figure. See [`DRAW_CALLS`].
 pub(crate) fn note_draw_calls(count: u64) {
     DRAW_CALLS.fetch_add(count, Relaxed);
+    #[cfg(all(test, feature = "probe"))]
+    DRAW_CALLS_HERE.with(|n| n.set(n.get() + count));
+}
+
+// Only the probe test `gpu::tests::the_space_setup_costs_nothing_a_flat_frame_can_notice`
+// reads it, so it is gated on `probe` too (dead code in a plain test build).
+#[cfg(all(test, feature = "probe"))]
+thread_local! {
+    /// [`DRAW_CALLS`], counted per thread, for a test that asserts on a
+    /// delta: another test drawing on its own thread at the same time
+    /// cannot move it ([`draw_calls_on_this_thread`]).
+    static DRAW_CALLS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The draw calls this thread has recorded in [`DRAW_CALLS`].
+#[cfg(all(test, feature = "probe"))]
+pub(crate) fn draw_calls_on_this_thread() -> u64 {
+    DRAW_CALLS_HERE.with(std::cell::Cell::get)
 }
 
 /// Closes the frame's draw-call accounting. Called once per `MapView::paint`,

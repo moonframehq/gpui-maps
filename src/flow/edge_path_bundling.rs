@@ -1203,7 +1203,7 @@ mod tests {
     fn how_long_a_flow_rebuild_takes() {
         for count in [50usize, 150, 300, 600, 1200] {
             let (edges, weights) = radial_corridors(count);
-            let started = std::time::Instant::now();
+            let started = crate::exec::Instant::now();
             let out = bundle_paths_loaded(&edges, &weights, PathBundlingParams::default());
             let took = started.elapsed();
             let points: usize = out.iter().map(|p| p.points.len()).sum();

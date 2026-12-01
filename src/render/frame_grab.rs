@@ -13,6 +13,20 @@
 //! map draws is in it -- basemap, overlays, dots, flows -- and nothing the
 //! host draws over the map (gpui panels, the logo) is.
 
+/// How long [`FrameGrab::read_bgra_async`] polls for the copy before it
+/// gives the frame up (a lost device or context never finishes it).
+#[cfg(target_arch = "wasm32")]
+const READ_ASYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What [`FrameGrab::read_bgra_async`]'s map callback hands its loop: the
+/// result once it has run, and the waker of the loop's wait.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct MapSlot {
+    result: Option<Result<(), wgpu::BufferAsyncError>>,
+    waker: Option<std::task::Waker>,
+}
+
 /// A frame copied off the surface, not yet read.
 pub struct FrameGrab {
     device: wgpu::Device,
@@ -98,6 +112,66 @@ impl FrameGrab {
         Ok((width, height, self.read_bytes(swap)?))
     }
 
+    /// [`Self::read_bgra`] in a browser, where a blocking `device.poll`
+    /// never sees the callback: non-blocking polls with a macrotask yield
+    /// between them, resuming at once when the map callback runs.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn read_bgra_async(self) -> Result<(u32, u32, Vec<u8>), String> {
+        let (width, height) = (self.width, self.height);
+        let swap = !self.bgra;
+        let slice = self.buffer.slice(..);
+        // The page has one thread: the callback fills a shared slot that the
+        // loop below reads, and wakes the loop if it is waiting.
+        let slot: std::rc::Rc<std::cell::RefCell<MapSlot>> = Default::default();
+        let filled = slot.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let waker = {
+                let mut slot = filled.borrow_mut();
+                slot.result = Some(result);
+                slot.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+        // WebGPU resolves the map on the event loop by itself, but wgpu's
+        // WebGL2 backend fires the callback only inside a `poll`, and only
+        // once the GL fence has signalled, which it does not do within the
+        // event-loop turn that submitted the copy. So poll, yield a
+        // macrotask, and poll again until the callback has run; on WebGPU
+        // the callback's wake ends the wait without the timer. The deadline
+        // turns a lost device into an error (the caller drops the frame and
+        // draws the next) instead of a map that never shows another frame.
+        let started = crate::timing::Instant::now();
+        let mapped = loop {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            if let Some(mapped) = slot.borrow_mut().result.take() {
+                break mapped;
+            }
+            if started.elapsed() >= READ_ASYNC_DEADLINE {
+                return Err(format!("the GPU did not finish the copy in {} s", READ_ASYNC_DEADLINE.as_secs()));
+            }
+            let mut timer = std::pin::pin!(crate::exec::sleep_ms(1));
+            std::future::poll_fn(|cx| {
+                {
+                    let mut waiting = slot.borrow_mut();
+                    if waiting.result.is_some() {
+                        return std::task::Poll::Ready(());
+                    }
+                    waiting.waker = Some(cx.waker().clone());
+                }
+                std::future::Future::poll(timer.as_mut(), cx)
+            })
+            .await;
+        };
+        mapped.map_err(|e| format!("the copy could not be read: {e}"))?;
+        let data = slice.get_mapped_range().map_err(|e| format!("the copy could not be read: {e}"))?;
+        let bytes = unpad(&data, self.width, self.height, self.bytes_per_row, swap);
+        drop(data);
+        self.buffer.unmap();
+        Ok((width, height, bytes))
+    }
+
     /// Maps the copy and unpads it, swapping R and B when `swap`.
     fn read_bytes(self, swap: bool) -> Result<Vec<u8>, String> {
         let slice = self.buffer.slice(..);
@@ -120,11 +194,17 @@ impl FrameGrab {
 #[must_use]
 pub fn unpad(data: &[u8], width: u32, height: u32, bytes_per_row: u32, bgra: bool) -> Vec<u8> {
     let row = width as usize * 4;
-    let mut out = Vec::with_capacity(row * height as usize);
-    for line in data.chunks(bytes_per_row as usize).take(height as usize) {
-        for px in line[..row].as_chunks::<4>().0 {
-            let (r, b) = if bgra { (px[2], px[0]) } else { (px[0], px[2]) };
-            out.extend_from_slice(&[r, px[1], b, 255]);
+    if row == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; row * height as usize];
+    // One 32-bit word a pixel: a byte-wise loop was a visible share of the
+    // browser frame (the map is read back every frame there).
+    for (src, dst) in data.chunks(bytes_per_row as usize).zip(out.chunks_exact_mut(row)) {
+        for (s, d) in src[..row].as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+            let px = u32::from_le_bytes(*s);
+            let px = if bgra { (px & 0x0000_ff00) | (px >> 16 & 0xff) | (px & 0xff) << 16 } else { px };
+            *d = (px | 0xff00_0000).to_le_bytes();
         }
     }
     out

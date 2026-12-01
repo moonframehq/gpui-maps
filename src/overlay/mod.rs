@@ -101,7 +101,7 @@ pub mod fgb;
 #[cfg(feature = "geoparquet")]
 pub mod geoparquet;
 /// The headless re-push harness (`examples/repush_bench.rs`). `probe` only.
-#[cfg(feature = "probe")]
+#[cfg(all(feature = "probe", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub mod repush_bench;
 
@@ -794,7 +794,8 @@ impl OverlaySnapshot {
     /// doc) -- must come from the same generation, and this is where that
     /// is guaranteed rather than remembered: a snapshot IS one generation's
     /// features and one generation's index, so there is no way to pass the
-    /// pair from two. `MapView::feature_at` calls only this.
+    /// pair from two. `MapView::feature_at` calls `feature_at_where`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn feature_at(
         &self,
         world: (f64, f64),

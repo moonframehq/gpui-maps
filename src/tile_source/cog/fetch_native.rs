@@ -241,7 +241,9 @@ async fn fetch_groups(reader: &Reader, groups: &[RangeGroup], limit: usize) -> R
     join_bounded(futures, limit).await.into_iter().collect()
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl crate::tile_source::TileSource for CogSource {
     /// PNG of the rendered tile -- for a caller that wants bytes. The map
     /// itself takes [`Self::fetch_rgba`]'s pixels and never encodes.

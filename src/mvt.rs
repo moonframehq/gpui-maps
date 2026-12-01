@@ -540,23 +540,77 @@ fn shrink_geometry(geometry: &mut geo_types::Geometry<i32>) {
 ///
 /// The only thing that changes is capacity, which no reader can observe.
 pub fn decode(bytes: Vec<u8>) -> anyhow::Result<DecodedTile> {
-    let data_hash = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut h);
-        // Never 0: that value means "not fingerprinted".
-        h.finish().max(1)
-    };
-    let mut pbf = Pbf::new(&bytes);
-    let mut layers = Vec::new();
-    while !pbf.eof() {
-        let (field, wire) = pbf.key()?;
-        match (field, wire) {
-            (3, 2) => layers.push(decode_layer(pbf.bytes()?)?),
-            _ => pbf.skip(wire)?,
-        }
+    let mut decoder = TileDecoder::new(bytes);
+    let done = decoder.step(&|| false)?;
+    debug_assert!(done, "a step that never yields decodes every layer");
+    Ok(decoder.finish())
+}
+
+/// [`decode`] a layer at a time, for a caller that must share its thread's
+/// time (the web shell's frame): [`Self::step`] decodes layers in wire
+/// order until `should_yield` says stop (polled between layers, never
+/// before a step's first), and [`Self::finish`] hands out the tile. The
+/// same walk over the same bytes as [`decode`], which is this run without
+/// yielding, so the tile is the same.
+pub struct TileDecoder {
+    bytes: Vec<u8>,
+    /// Where the next top-level field starts.
+    pos: usize,
+    data_hash: u64,
+    layers: Vec<Layer>,
+}
+
+impl TileDecoder {
+    /// Fingerprints `bytes` ([`DecodedTile::data_hash`]); no layer is
+    /// decoded yet.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let data_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            // Never 0: that value means "not fingerprinted".
+            h.finish().max(1)
+        };
+        Self { bytes, pos: 0, data_hash, layers: Vec::new() }
     }
-    Ok(DecodedTile { data_hash, layers })
+
+    /// Decodes the next layers until `should_yield` returns true between
+    /// two of them. `Ok(true)` once the whole tile is decoded.
+    ///
+    /// # Errors
+    ///
+    /// What [`decode`] fails with, on the layer it fails on.
+    pub fn step(&mut self, should_yield: &dyn Fn() -> bool) -> anyhow::Result<bool> {
+        let mut pbf = Pbf { bytes: &self.bytes, pos: self.pos };
+        let mut first = true;
+        while !pbf.eof() {
+            let (field, wire) = pbf.key()?;
+            match (field, wire) {
+                (3, 2) => {
+                    if !first && should_yield() {
+                        // Back to this field's key, so the next step reads it again.
+                        return Ok(false);
+                    }
+                    first = false;
+                    self.layers.push(decode_layer(pbf.bytes()?)?);
+                    self.pos = pbf.pos;
+                }
+                _ => {
+                    pbf.skip(wire)?;
+                    self.pos = pbf.pos;
+                }
+            }
+        }
+        self.pos = pbf.pos;
+        Ok(true)
+    }
+
+    /// The tile, once [`Self::step`] returned `Ok(true)`.
+    #[must_use]
+    pub fn finish(self) -> DecodedTile {
+        DecodedTile { data_hash: self.data_hash, layers: self.layers }
+    }
 }
 
 /// One `Tile.Layer`.
@@ -1836,5 +1890,27 @@ mod allocator_tests {
         let small: Vec<u8> = vec![0; 64];
         let large: Vec<u8> = vec![0; 65536];
         assert!(allocated_bytes(&large) > allocated_bytes(&small));
+    }
+}
+
+#[cfg(test)]
+mod stepped_tests {
+    use super::*;
+
+    /// [`TileDecoder`] stepped one layer at a time gives the one-call tile.
+    #[test]
+    fn a_stepped_decode_is_the_one_call_decode() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let bytes = std::fs::read(format!("{root}/benches/fixtures/shinjuku_z14.pbf")).expect("vendored Shinjuku tile");
+        let want = decode(bytes.clone()).expect("fixture decodes");
+        let mut decoder = TileDecoder::new(bytes);
+        let mut steps = 1;
+        while !decoder.step(&|| true).expect("decodes") {
+            steps += 1;
+        }
+        assert_eq!(steps, want.layers.len(), "one layer a step");
+        let got = decoder.finish();
+        assert_eq!(got.data_hash, want.data_hash);
+        assert_eq!(format!("{:?}", got.layers), format!("{:?}", want.layers));
     }
 }

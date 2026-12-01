@@ -23,7 +23,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::exec::Instant;
 
 use super::MapView;
 use crate::geo::TileId;
@@ -364,7 +365,7 @@ impl MapView {
         let join = runtime.spawn(async move {
             let bytes = source.fetch(tile).await?;
             let Some(bytes) = bytes else { return Ok(None) };
-            let decoded = tokio::task::spawn_blocking(move || {
+            let decoded = crate::exec::spawn_blocking(move || {
                 let started = Instant::now();
                 let features = vector_tiles::tile_features(&layers, tile, bytes, zoom);
                 features.map(|f| (f, started.elapsed().as_secs_f64() * 1000.0))

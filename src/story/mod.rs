@@ -13,6 +13,7 @@ pub mod furniture;
 pub mod layout;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media;
+pub mod mips;
 #[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fixture;

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use crate::exec::Instant;
 
 use super::MapView;
 use crate::overlay::points::{self, ViewKey};

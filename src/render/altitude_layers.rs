@@ -303,7 +303,7 @@ pub(crate) struct AltitudeLayers {
     /// When the delayed wake queued for the moving dots or the inertial
     /// lines fires; a later paint queues another only if it needs one
     /// sooner, or this one has fired.
-    pub(crate) redraw_wake_at: Option<std::time::Instant>,
+    pub(crate) redraw_wake_at: Option<crate::exec::Instant>,
     /// [`AltitudeFrame::dot_motion`] of the keyframed layers as last drawn
     /// under a running clock, with their keyframe events
     /// ([`AltitudeLayers::keyed_motion`]); still when none was (or paused).

@@ -77,8 +77,23 @@ pub fn new_font_system() -> glyphon::FontSystem {
     // both the capture session's and the live map's `FontSystem` carry
     // them. See `load_story_fonts`.
     load_story_fonts(&mut db);
+    // A browser has no system fonts to load: the map's labels shape with
+    // the Latin faces compiled in (see `BROWSER_MAP_FONTS`).
+    #[cfg(target_arch = "wasm32")]
+    for bytes in BROWSER_MAP_FONTS {
+        db.load_font_data(bytes.to_vec());
+    }
     new_font_system_from_db(locale, db)
 }
+
+/// The faces a `MapView` in a browser labels with: Noto Sans Latin, regular
+/// and bold (about 140 KB). The CJK subsets stay out of the module (1.4 MB);
+/// a script without a face here draws no label in a browser yet.
+#[cfg(target_arch = "wasm32")]
+const BROWSER_MAP_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/NotoSans-Regular.latin-subset.ttf"),
+    include_bytes!("../assets/fonts/NotoSans-Bold.latin-subset.ttf"),
+];
 
 /// Loads the story design system's card faces (spec §4.1, D5) into `db`.
 /// Native only (ruling P6): a no-op on iOS and wasm32, where
@@ -773,6 +788,7 @@ impl TextStyle {
     /// carries the result, so a tracked token on an Arabic headline and
     /// the same headline untracked are one cache entry.
     #[must_use]
+    #[inline]
     pub fn for_text(self, text: &str) -> Self {
         if self.letter_spacing_milli_em == 0 || !text.chars().any(takes_no_tracking) {
             return self;

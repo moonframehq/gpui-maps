@@ -259,16 +259,16 @@ mod probe {
         let across: Vec<f64> = std::env::var("GPUI_MAP_PLACES_PROBE_ACROSS").ok().map_or_else(|| vec![40.0, 60.0, 90.0], |v| v.split(',').filter_map(|n| n.parse().ok()).collect());
         for a in across {
             let r = auto_place_radius_m(&ends, a);
-            let t = std::time::Instant::now();
+            let t = crate::exec::Instant::now();
             let p = cluster(&o, &d, Some(&w), None, PlaceOptions { radius_m: r, max_places: 0 });
             let cluster_ms = t.elapsed().as_secs_f64() * 1e3;
-            let t = std::time::Instant::now();
+            let t = crate::exec::Instant::now();
             let g = OdGrid::from_places(&o, &d, Some(&w), &p, r);
             let grid_ms = t.elapsed().as_secs_f64() * 1e3;
             let pairs: Vec<_> = g.pairs.iter().take(top).collect();
             let edges: Vec<PathEdge> = pairs.iter().map(|q| PathEdge { from: g.cells[q.from as usize].centroid, to: g.cells[q.to as usize].centroid }).collect();
             let weights: Vec<f64> = pairs.iter().map(|q| q.weight).collect();
-            let t = std::time::Instant::now();
+            let t = crate::exec::Instant::now();
             let out = bundle_paths_loaded(&edges, &weights, PathBundlingParams { samples: 32, unrouted_bow: 0.0, ..Default::default() });
             let routed = out.iter().filter(|p| p.routed).count();
             println!(

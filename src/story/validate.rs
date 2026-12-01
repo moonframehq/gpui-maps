@@ -102,7 +102,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::capture::{CaptureRequest, LabelFonts};
+use crate::capture::CaptureRequest;
 use crate::geo::TileId;
 use crate::story::overlay_layers::{document_feature_count, layer_sources, LayerSource};
 use crate::story::player::{line_and_polygon_points, overlay_doc, DesignCtx, SceneInputs, BASEMAP_COMPACT, BASEMAP_COMPACT_STROKES};
@@ -414,14 +414,7 @@ pub struct DesignReport {
     pub map_share_min: f32,
 }
 
-/// The shipped label faces (spec §5.5), `font_fallback::SHIPPED_FONTS`
-/// (the browser shell's list and order), default family `Noto Sans`.
-/// Every machine shapes the same glyphs from these.
-#[must_use]
-pub fn shipped_label_fonts() -> LabelFonts {
-    let files: Vec<Vec<u8>> = crate::font_fallback::SHIPPED_FONTS.iter().map(|f| f.to_vec()).collect();
-    (files.into(), "Noto Sans".to_string())
-}
+pub use crate::capture::shipped_label_fonts;
 
 /// A user-supplied tile or archive URL as it may appear in the manifest,
 /// on stderr and in a cache directory name: no query string or fragment

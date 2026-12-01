@@ -61,6 +61,20 @@ pub(crate) mod bad_normal_dump;
 // Zoom-continuity log for tiled overlays; see the module doc.
 #[cfg(feature = "probe")]
 pub mod zoom_probe;
+
+/// [`zoom_probe::timed_offthread`] under `probe`, plain `f()` without it.
+#[inline]
+pub(crate) fn timed_offthread<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "probe")]
+    {
+        zoom_probe::timed_offthread(name, f)
+    }
+    #[cfg(not(feature = "probe"))]
+    {
+        let _ = name;
+        f()
+    }
+}
 // The glow: a Rayleigh/Mie scattering integral run full-screen over the
 // globe, gated on the same transition everything else in this plan is. `pub`
 // because `Atmosphere` and `Sun` are consumer-facing settings, reached
@@ -99,6 +113,11 @@ mod camera;
 // The 8-byte tile vertex (`i16x2` position, `u16` paint index, `u16`
 // flags) and the paint table `vs_compact` reads. See its module docs.
 pub mod compact;
+// The compact CPU triangulation `MapView` keeps for each basemap tile
+// after upload (24-byte geometry, paint from the plan). See its module docs.
+pub mod kept;
+// The mesh half of a basemap bake as bytes, for a browser bake worker.
+pub mod bake_transfer;
 // Instanced circles: one 16-byte instance per overlay dot. See its module docs.
 pub mod circles;
 // `fill-extrusion` roofs and walls: the 12-byte extrusion vertex and the
@@ -198,6 +217,9 @@ pub mod nav_layer;
 // flat mercator function for a spherical answer, which is why the browser
 // drew a globe with a blank hemisphere.
 pub mod cover_plan;
+// The web shell's per-frame bake deadline, from its own measured frames.
+// Pure, so it is unit-tested here; only `web/src/app.rs` uses it.
+pub mod bake_clock;
 // Whether one frame's imagery draws, at what opacity, and at what cover
 // zoom -- the raster counterpart of `frame_plan`. `pub` for the same reason
 // `frame_plan` is: `RasterPlan` and `raster_plan` are consumer-facing (every
@@ -303,7 +325,7 @@ pub use alloc::{
     PaintPhases, PhaseLap, PAINT_PHASE_COUNT, PAINT_PHASE_SAMPLES,
 };
 pub use gpu::{
-    CompactBuffers, DotGroupGpu, DotTileGpu, GlobeParams, GpuContext, HorizonFog, PaintTableGpu, PassTimer, SpaceDraw, TileBuffers, TileClip, TileDraw,
+    CompactBuffers, DotGroupGpu, DotTileGpu, GlobeParams, GpuContext, HorizonFog, PaintTableGpu, PassTimer, SpaceDraw, TileBufferBytes, TileBuffers, TileClip, TileDraw,
     TilePipeline, LINE_FX_NONE,
 };
 // The globe's backdrop and star field. `Space` is the consumer-facing
@@ -332,7 +354,7 @@ pub use mesh::{
     splice_changed_ops,
     tessellate_overlay_plan, tessellate_plan, tessellate_plan_with_ranges, tessellate_plan_with_ranges_cancellable,
     tessellate_plan_with_ranges_reusing,
-    OpSpan, TileMesh, Vertex,
+    OpSpan, PlanTessellation, TileMesh, Vertex,
 };
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))] // map_view-only; see this file's module comment
 pub(crate) use plate_pipeline::{PlateInstance, PlatePipeline};

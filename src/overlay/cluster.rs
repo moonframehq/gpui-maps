@@ -606,6 +606,20 @@ impl Level {
         self.x.len()
     }
 
+    /// An empty level with room for exactly `n` items in every column.
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            x: Vec::with_capacity(n),
+            y: Vec::with_capacity(n),
+            id: Vec::with_capacity(n),
+            parent: Vec::with_capacity(n),
+            count: Vec::with_capacity(n),
+            rep: Vec::with_capacity(n),
+            agg: Vec::with_capacity(n),
+            tree: Kd::default(),
+        }
+    }
+
     fn push_from(&mut self, from: &Level, i: usize) {
         self.x.push(from.x[i]);
         self.y.push(from.y[i]);
@@ -713,7 +727,7 @@ impl ClusterIndex {
         }
         phases.sort_ms = started.elapsed().as_secs_f64() * 1e3;
 
-        let mut raw = Level::default();
+        let mut raw = Level::with_capacity(points.len());
         let mut keys: Vec<u64> = Vec::with_capacity(if grid { points.len() } else { 0 });
         for &(key, i, x, y) in &projected {
             raw.x.push(x);
@@ -809,8 +823,30 @@ impl ClusterIndex {
             None => key >> shift,
         };
         let nprops = self.options.properties.len();
-        let mut out = Level::default();
-        let mut out_keys = Vec::new();
+        // The level's exact length first, so its columns are allocated
+        // once. Grown by doubling, every column's outgrown buffers are
+        // freed mid-build, and macOS 27's large-allocation cache keeps
+        // them resident: +310 MB of peak RSS on the 2 M point gate run
+        // (`docs/measurements/2026-11-17-sdk-core-baseline.md`).
+        let mut len = 0;
+        let mut start = 0;
+        while start < finer.len() {
+            let c = cell(keys[start]);
+            let mut end = start + 1;
+            while end < finer.len() && cell(keys[end]) == c {
+                end += 1;
+            }
+            // Every item counts at least 1, so a run of `min_points` items
+            // merges without summing its counts.
+            let run = end - start;
+            let merges = run > 1
+                && (run >= self.options.min_points as usize
+                    || finer.count[start..end].iter().sum::<u32>() >= self.options.min_points);
+            len += if merges { 1 } else { run };
+            start = end;
+        }
+        let mut out = Level::with_capacity(len);
+        let mut out_keys = Vec::with_capacity(len);
         let mut start = 0;
         while start < finer.len() {
             let c = cell(keys[start]);

@@ -9,6 +9,16 @@
 //! one-shot `capture` of the same scenes (the other five scenes hashed
 //! unchanged there), and the merged session path reproduces all seven
 //! bit for bit.
+//!
+//! **One re-bless, for the one-pass label halo** (engine-perf issue 06,
+//! owner decision 2026-11-19). The three Singapore label scenes
+//! (`sg_z14_flat_labels`, `sg_z15_pitch45_bearing30`, `sg_z11_globe_band`)
+//! changed; the four scenes without labels hashed unchanged. The file was
+//! removed and blessed again with `GPUI_MAP_BLESS_GOLDEN=1`. With
+//! `GPUI_MAP_HALO=copies` the old hashes still come out, and every pixel
+//! that differs lies within 2 px of a label the old halo drew (or, at the
+//! frame's top row, the rim of a halo whose glyphs are just above the
+//! frame). Proof rows: `docs/superpowers/proof/2026-10-story-design-rebless.md`.
 use super::*;
 use crate::geo::TileId;
 
@@ -172,7 +182,12 @@ fn every_golden_scene_is_bit_identical_to_the_blessed_hash() {
 /// `50a591fc…` -> `362daae6…`, differing=1450 worst=190 pixels=518400,
 /// bbox (0, 10, 960, 114) -- labels behind the Marina Bay towers. Proof
 /// row: `docs/superpowers/proof/2026-10-story-design-rebless.md`.
-const ENHANCED_BUILDINGS_HASH: &str = "362daae67c88eb9f9bc1ae85aeeeb44ecf06ad3653510420056e26598d9b0426";
+/// Re-blessed for the one-pass label halo (engine-perf issue 06, owner
+/// decision 2026-11-19): `362daae6…` -> `326e5edc…`, differing=5301
+/// worst=107 pixels=518400, every differing pixel within 2 px of a label
+/// that the offset-copy halo drew (`GPUI_MAP_HALO=copies` still gives the
+/// old hash). Proof row in the same file.
+const ENHANCED_BUILDINGS_HASH: &str = "326e5edcd4dd14e8a9923e275a226a144d90a4a3b46c441d79260eadae51c755";
 
 /// **Master's denser 3D buildings, through the session path.** The merge
 /// of master 695e442 moved master's `capture_async` changes (building
@@ -181,7 +196,10 @@ const ENHANCED_BUILDINGS_HASH: &str = "362daae67c88eb9f9bc1ae85aeeeb44ecf06ad365
 /// `capture` of the same three scenes (a temporary probe on master's tree,
 /// store = `request.resolved(&style).cover()`), not a bless of this code:
 /// the merged path must reproduce them bit for bit. The floor/no-floor pair
-/// differs, so the floor is live here, not a no-op.
+/// differs, so the floor is live here, not a no-op. The two MapLibre-look
+/// hashes were re-blessed for the one-pass label halo (engine-perf issue
+/// 06, 2026-11-19): only label halo pixels moved (proof rows in
+/// `docs/superpowers/proof/2026-10-story-design-rebless.md`).
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "golden hashes are blessed on macOS/Metal; another GPU or driver rasterizes differently")]
 fn master_building_scenes_match_master_one_shot_bit_for_bit() {
@@ -207,8 +225,8 @@ fn master_building_scenes_match_master_one_shot_bit_for_bit() {
             },
             ENHANCED_BUILDINGS_HASH,
         ),
-        ("MapLibre look, no floor", CaptureRequest { disable_building_floor: true, ..sg(15.5, 55.0, 40.0) }, "bd26f68c97c137bdcd1c71fb5d97eb07c6f117e61ee8bde2275a28182064b7bf"),
-        ("MapLibre look, floor", sg(15.5, 55.0, 40.0), "facd96fc86d6ebc4f5b9cc3b45e04546c5f5002e94105cf1f30981177303340b"),
+        ("MapLibre look, no floor", CaptureRequest { disable_building_floor: true, ..sg(15.5, 55.0, 40.0) }, "adc7937e156015be354e0e6548e09bb88a55357c9dcb777f0defad34055d4f03"),
+        ("MapLibre look, floor", sg(15.5, 55.0, 40.0), "2f09f5023cc28179258ca4a2a71221a9967cf6c4064e0bca093331501c505529"),
     ];
     let style = liberty();
     let mut session = CaptureSession::new_blocking(None).expect("a headless device");

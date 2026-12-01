@@ -881,13 +881,13 @@ impl FfmpegSink {
     /// ffmpeg stopped reading gets `EPIPE` and the join returns.
     fn close_and_wait(&mut self) -> anyhow::Result<(std::process::ExitStatus, Option<std::io::Error>)> {
         drop(self.tx.take());
-        let deadline = std::time::Instant::now() + self.stall_timeout;
+        let deadline = crate::exec::Instant::now() + self.stall_timeout;
         let status = loop {
             let child = self.child.as_mut().ok_or_else(|| anyhow::anyhow!("ffmpeg already finished"))?;
             if let Some(status) = child.try_wait().context("waiting for ffmpeg")? {
                 break status;
             }
-            if std::time::Instant::now() >= deadline {
+            if crate::exec::Instant::now() >= deadline {
                 self.kill();
                 return Err(self.failure(format!(
                     "ffmpeg did not exit within {:.1} s of its input closing and was killed",
@@ -939,7 +939,7 @@ impl FrameSink for FfmpegSink {
             anyhow::bail!("frame {n} has {} bytes of RGBA, {}x{} needs {expected}", frame.rgba.len(), self.width, self.height);
         }
         use std::sync::mpsc::TrySendError;
-        let started = std::time::Instant::now();
+        let started = crate::exec::Instant::now();
         // One copy per frame (8 MB at 1080p): the writer thread needs an
         // owned buffer and `&Capture` is only borrowed.
         let mut buf = frame.rgba.clone();

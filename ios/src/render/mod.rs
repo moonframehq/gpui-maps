@@ -71,6 +71,7 @@
 //! DROPPED: mask_timer -- the dot mask pass's GPU timer, a `probe`-feature diagnostic (`world_dots`); the iOS shell builds without `probe`.
 //! DROPPED: zoom_probe -- the `probe`-feature zoom-continuity log; its hooks live in `map_view`, which is not in the closure.
 //! DROPPED: macos_layer -- AppKit's `NSView`, and gpui. Dropped because it is *AppKit*, not because it is Metal: `gpu.rs` runs on Metal here exactly as it does on the desktop.
+//! DROPPED: bake_clock -- the web shell's per-frame bake deadline (`web/src/app.rs`); nothing in this crate's closure calls it.
 //! DROPPED: marker_pipeline -- the story-marker disc pass; only `map_view` and `capture` (story overlays) draw story markers, and neither is in the closure.
 //!
 //! `glyph_atlas`, `icon_pipeline` and `label_plan` were dropped here on a
@@ -135,6 +136,11 @@ pub mod globe;
 #[allow(dead_code)]
 #[path = "../../../src/render/compact.rs"]
 pub mod compact;
+// The kept CPU mesh `gpu.rs` installs basemap tiles from
+// (`TilePipeline::install_basemap_prepared`, `KeptMesh`).
+#[allow(dead_code)]
+#[path = "../../../src/render/kept.rs"]
+pub mod kept;
 // The instance `gpu.rs`'s circle pipeline is built over. The shell draws no
 // overlay sources yet, so nothing here makes circles.
 #[allow(dead_code)]

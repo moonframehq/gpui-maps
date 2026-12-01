@@ -1775,6 +1775,50 @@ fn stroke_per_point(join: crate::style::LineJoin) -> (usize, usize) {
     }
 }
 
+/// Extra vertices one ROUND cap adds at a line end: lyon flattens the
+/// half circle at the fixed `STROKE_TESSELLATION_WIDTH` and
+/// `STROKE_TOLERANCE`, so the count is a constant. Measured on Liberty
+/// over the vendored z14 tiles and nine Singapore z12 tiles (2026-11-19,
+/// `examples/tile_bytes.rs --estimate`): round-cap lines carry 14.0-14.1
+/// vertices more per line than butt-cap ones of the same points.
+const ROUND_CAP_VERTICES: usize = 7;
+/// Indices one round cap adds: a fan of `ROUND_CAP_VERTICES` triangles
+/// (41.9-42.4 more per line on the same measurement).
+const ROUND_CAP_INDICES: usize = 21;
+/// Extra vertices and indices one SQUARE cap adds: the end pushed out by
+/// half a width, two vertices and two triangles.
+const SQUARE_CAP_VERTICES: usize = 2;
+const SQUARE_CAP_INDICES: usize = 6;
+
+/// The `(vertices, indices)` estimate for one stroked line of `points`
+/// input points.
+///
+/// The join prices every INTERIOR point (`stroke_per_point`); each of the
+/// two END points has no join and is priced as a plain stroke point plus its
+/// cap. The cap term was missing until 2026-11-19, and Liberty's roads are
+/// round-capped: a z12 Singapore tile of short round-capped road segments
+/// came out 3-12 % over its estimate, so the vertex `Vec` doubled past the
+/// reservation and peaked at 2.5x the mesh it kept (93.9 MB against 37.8
+/// MB on 12/3230/2032), a transient macOS 27 keeps resident after it is
+/// freed. A line with no interior point is two plain ends.
+fn stroke_line_estimate(points: usize, join: crate::style::LineJoin, cap: crate::style::LineCap) -> (usize, usize) {
+    if points == 0 {
+        return (0, 0);
+    }
+    let (join_v, join_i) = stroke_per_point(join);
+    let (cap_v, cap_i) = match cap {
+        crate::style::LineCap::Butt => (0, 0),
+        crate::style::LineCap::Round => (ROUND_CAP_VERTICES, ROUND_CAP_INDICES),
+        crate::style::LineCap::Square => (SQUARE_CAP_VERTICES, SQUARE_CAP_INDICES),
+    };
+    let ends = points.min(2);
+    let interior = points - ends;
+    (
+        interior * join_v + ends * (STROKE_VERTICES_PER_POINT + cap_v),
+        interior * join_i + ends * (STROKE_INDICES_PER_POINT + cap_i),
+    )
+}
+
 /// How many vertices lyon's FILL tessellator emits per input ring point.
 ///
 /// Measured at `1.00 * n` (`0.990`-`1.000` over convex rings of 100 and
@@ -1870,7 +1914,14 @@ const FILL_INDICES_PER_CROSSING: usize = 704;
 /// Buffers below this many bytes are never shrunk for an estimate's
 /// overshoot alone: they do not leak (`reserve_for_ops`), and a tile bake
 /// should not pay a `realloc` to give back a few kilobytes.
-const SHRINK_MIN_BYTES: usize = 8 << 20;
+///
+/// 1 MB, down from 8 MB on 2026-11-19, when the stroke estimate learned
+/// line caps (`stroke_line_estimate`) and so overshoots by design rather
+/// than undershooting into a doubling: an ordinary basemap tile's mesh is
+/// 1-8 MB (2.4 MB on the Singapore z14 fixture), and below 8 MB its
+/// 18-26 % overshoot stayed with the mesh for as long as `mesh_cache`
+/// held it. The `realloc` that gives it back runs on the bake worker.
+const SHRINK_MIN_BYTES: usize = 1 << 20;
 
 /// Gives back a buffer's tail when it carries more than 10 % slack that
 /// THIS bake created: a doubling past the reservation (`outgrew`), or a
@@ -1940,23 +1991,18 @@ fn estimate_buffer_capacity(
                 };
                 add(crossings, FILL_VERTICES_PER_CROSSING, FILL_INDICES_PER_CROSSING);
             }
-            PaintOp::Line { geometry, join, .. } => match &**geometry {
+            PaintOp::Line { geometry, join, cap, .. } => match &**geometry {
                 LineString(l) => {
-                    let (v, i) = stroke_per_point(*join);
-                    add(l.0.len() + subdivide::line_crossings(l, subdivision, extent, coord_scale), v, i);
+                    let points = l.0.len() + subdivide::line_crossings(l, subdivision, extent, coord_scale);
+                    let (v, i) = stroke_line_estimate(points, *join, *cap);
+                    add(1, v, i);
                 }
                 MultiLineString(ml) => {
-                    let (v, i) = stroke_per_point(*join);
-                    add(
-                        ml.0.iter()
-                            .map(|line| {
-                                line.0.len()
-                                    + subdivide::line_crossings(line, subdivision, extent, coord_scale)
-                            })
-                            .sum(),
-                        v,
-                        i,
-                    );
+                    for line in &ml.0 {
+                        let points = line.0.len() + subdivide::line_crossings(line, subdivision, extent, coord_scale);
+                        let (v, i) = stroke_line_estimate(points, *join, *cap);
+                        add(1, v, i);
+                    }
                 }
                 Point(_) => add(1, DOT_VERTICES, DOT_INDICES),
                 MultiPoint(mp) => add(mp.0.len(), DOT_VERTICES, DOT_INDICES),
@@ -2273,6 +2319,76 @@ pub fn tessellate_plan_with_ranges_reusing(
     shrink_if_overgrown(&mut buffers.vertices, large && reserved_vertices != donor_vertices, outgrew_vertices);
     shrink_if_overgrown(&mut buffers.indices, large && reserved_indices != donor_indices, outgrew_indices);
     Ok((TileMesh { vertices: buffers.vertices, indices: buffers.indices }, spans))
+}
+
+/// [`tessellate_plan_with_ranges`] in steps: [`Self::step`] tessellates
+/// ops in plan order until `should_yield` says the caller's time is up
+/// (polled between ops, never before the first of a step, so every step
+/// makes progress), and [`Self::finish`] returns the mesh and spans.
+///
+/// The web shell has no worker to hand a bake to, and a whole dense tile
+/// is 10-20 ms of tessellation on its main thread; in steps it shares the
+/// frame budget op by op. The result is byte-identical to
+/// [`tessellate_plan_with_ranges`]: the same reservation, the same ops
+/// appended in the same order (an op's vertices do not depend on which
+/// call appended it, [`append_ops`]), and the same trim at the end.
+pub struct PlanTessellation {
+    buffers: VertexBuffers<Vertex, u32>,
+    spans: Vec<OpSpan>,
+    reserved: (usize, usize),
+    extent: u32,
+    coord_scale: f32,
+    subdivision: Subdivision,
+}
+
+impl PlanTessellation {
+    /// Reserves for the whole of `plan`, as [`tessellate_plan_with_ranges`]
+    /// does before its first op.
+    #[must_use]
+    pub fn new(plan: &PaintPlan, extent: u32, coord_scale: f32, subdivision: Subdivision) -> Self {
+        let mut buffers: VertexBuffers<Vertex, u32> = VertexBuffers::new();
+        let (want_vertices, want_indices) = estimate_buffer_capacity(&plan.ops, coord_scale, extent, subdivision);
+        buffers.vertices.reserve_exact(want_vertices);
+        buffers.indices.reserve_exact(want_indices);
+        let reserved = (buffers.vertices.capacity(), buffers.indices.capacity());
+        Self { buffers, spans: Vec::with_capacity(plan.ops.len()), reserved, extent, coord_scale, subdivision }
+    }
+
+    /// Tessellates the next ops of `plan` (the plan given to [`Self::new`])
+    /// until `should_yield` returns true between two ops. Returns whether
+    /// every op is done.
+    pub fn step(&mut self, plan: &PaintPlan, should_yield: &dyn Fn() -> bool) -> bool {
+        let next = self.spans.len();
+        if next < plan.ops.len() {
+            let first = std::cell::Cell::new(true);
+            let stop = || !first.replace(false) && should_yield();
+            append_ops(
+                &mut self.buffers,
+                &plan.ops[next..],
+                self.coord_scale,
+                self.extent,
+                self.subdivision,
+                &mut self.spans,
+                &stop,
+            );
+        }
+        self.spans.len() == plan.ops.len()
+    }
+
+    /// The mesh and its op spans, trimmed as [`tessellate_plan_with_ranges`]
+    /// trims them. Call after [`Self::step`] returned true.
+    #[must_use]
+    pub fn finish(self) -> (TileMesh, Vec<OpSpan>) {
+        let Self { mut buffers, spans, reserved: (reserved_vertices, reserved_indices), .. } = self;
+        let outgrew_vertices = buffers.vertices.capacity() > reserved_vertices;
+        let outgrew_indices = buffers.indices.capacity() > reserved_indices;
+        let large = reserved_vertices * std::mem::size_of::<Vertex>() + reserved_indices * std::mem::size_of::<u32>()
+            >= SHRINK_MIN_BYTES;
+        // No donor: the reservation is always this bake's own (`donor` 0).
+        shrink_if_overgrown(&mut buffers.vertices, large && reserved_vertices != 0, outgrew_vertices);
+        shrink_if_overgrown(&mut buffers.indices, large && reserved_indices != 0, outgrew_indices);
+        (TileMesh { vertices: buffers.vertices, indices: buffers.indices }, spans)
+    }
 }
 
 /// [`tessellate_plan_with_ranges_reusing`] for an overlay source: the same
@@ -2834,100 +2950,153 @@ pub fn splice_changed_ops(
     extent: u32,
     subdivision: Subdivision,
 ) -> bool {
-    assert_eq!(
-        spans.len(),
-        old.ops.len(),
-        "spans must align 1:1 with old.ops -- splice_changed_ops must only be called with spans \
-         produced by tessellating `old`"
-    );
-
-    let (prefix, suffix) = splice_alignment(old, new);
-
-    if prefix == 0 && suffix == 0 {
+    let Some(cut) = SpliceCut::new(spans, old, new, mesh.vertices.len(), mesh.indices.len()) else {
         return false;
-    }
-
-    let old_middle = prefix..old.ops.len() - suffix;
-    let new_middle = prefix..new.ops.len() - suffix;
-
-    // Where the middle sits in the buffers today. An op's span can be empty
-    // (`Background`, or a geometry that tessellated to nothing), so the cut
-    // points are taken from the surrounding spans rather than from the first
-    // and last op of the middle: the end of the last retained prefix op, and
-    // the start of the first retained suffix op. With no prefix that is 0;
-    // with no suffix it is the buffer's end.
-    let cut_vertices = spans.get(prefix.wrapping_sub(1)).map_or(0, |s| s.vertices.end)
-        ..spans.get(old_middle.end).map_or(mesh.vertices.len(), |s| s.vertices.start);
-    let cut_indices = spans.get(prefix.wrapping_sub(1)).map_or(0, |s| s.indices.end)
-        ..spans.get(old_middle.end).map_or(mesh.indices.len(), |s| s.indices.start);
-
-    // Tessellate the replacement run on its own. `append_ops` gives spans
-    // relative to this fresh buffer; they are rebased onto the real one
-    // below.
-    let mut replacement: VertexBuffers<Vertex, u32> = VertexBuffers::new();
-    // Same reason as in `tessellate_plan_with_ranges`, and for the same
-    // price: this buffer is only ever tile-sized (a splice runs on a tile's
-    // plan, never the overlay's), so it is below the size that leaks -- but
-    // it is the same growth pattern from the same empty `Vec`, and the
-    // estimate costs one pass over the replacement ops' ring lengths.
-    reserve_for_ops(&mut replacement, &new.ops[new_middle.clone()], coord_scale, extent, subdivision);
-    let mut replacement_spans = Vec::with_capacity(new_middle.len());
-    // The SAME subdivision the whole mesh was baked with, not
-    // `Subdivision::NONE`: a spliced op must come out exactly as a full
-    // re-tessellation would, which is what
-    // `splicing_one_removed_op_matches_a_full_retessellation` pins, and a
-    // splice at a different granularity would leave one op unsubdivided in
-    // an otherwise subdivided tile.
-    append_ops(
-        &mut replacement,
-        &new.ops[new_middle.clone()],
-        coord_scale,
-        extent,
-        subdivision,
-        &mut replacement_spans,
-        // A splice runs on the UI thread inside one `set_feature_paint`
-        // call, synchronously, with nothing able to supersede it before it
-        // returns. There is no generation to poll and nothing to abort to.
-        &|| false,
-    );
-
-    let vertex_delta = replacement.vertices.len() as isize - cut_vertices.len() as isize;
-    let index_delta = replacement.indices.len() as isize - cut_indices.len() as isize;
-    let vertex_base = cut_vertices.start;
-
-    // Every index the replacement emitted is relative to its own empty
-    // buffer, so it shifts by where the middle starts. Every index in the
-    // RETAINED SUFFIX still points at the vertex numbering from before the
-    // splice, so it shifts by however much the middle grew or shrank.
-    // Indices in the retained prefix address vertices below the cut and need
-    // no adjustment at all.
-    let rebased = replacement.indices.iter().map(|i| i + vertex_base as u32).collect::<Vec<u32>>();
-    mesh.vertices.splice(cut_vertices.clone(), replacement.vertices);
-    mesh.indices.splice(cut_indices.clone(), rebased);
-    let suffix_indices_start = (cut_indices.start as isize + replacement.indices.len() as isize) as usize;
-    for index in &mut mesh.indices[suffix_indices_start..] {
-        *index = (*index as isize + vertex_delta) as u32;
-    }
-
-    let shift = |range: &std::ops::Range<usize>, delta: isize| {
-        (range.start as isize + delta) as usize..(range.end as isize + delta) as usize
     };
-    let spliced: Vec<OpSpan> = replacement_spans
-        .iter()
-        .map(|span| OpSpan {
-            vertices: shift(&span.vertices, vertex_base as isize),
-            indices: shift(&span.indices, cut_indices.start as isize),
-        })
-        .chain(spans[old_middle.end..].iter().map(|span| OpSpan {
-            vertices: shift(&span.vertices, vertex_delta),
-            indices: shift(&span.indices, index_delta),
-        }))
-        .collect();
-    spans.truncate(prefix);
-    spans.extend(spliced);
-
+    let (replacement, replacement_spans) = cut.tessellate(new, coord_scale, extent, subdivision);
+    cut.apply(&mut mesh.vertices, &mut mesh.indices, spans, replacement.vertices, &replacement.indices, &replacement_spans);
     debug_assert_eq!(spans.len(), new.ops.len(), "a splice must leave one span per new op");
     true
+}
+
+/// Where [`splice_changed_ops`] cuts a mesh: the prefix/suffix alignment of
+/// the two plans and the vertex and index ranges of the misaligned middle.
+/// Shared by the 92-byte mesh and the compact kept mesh
+/// (`render::kept::KeptMesh`), so both splice the same ranges the same way.
+pub(crate) struct SpliceCut {
+    prefix: usize,
+    old_middle_end: usize,
+    new_middle: std::ops::Range<usize>,
+    cut_vertices: std::ops::Range<usize>,
+    cut_indices: std::ops::Range<usize>,
+}
+
+impl SpliceCut {
+    /// `None` when the two plans share no leading or trailing ops.
+    pub(crate) fn new(spans: &[OpSpan], old: &PaintPlan, new: &PaintPlan, vertices: usize, indices: usize) -> Option<Self> {
+        assert_eq!(
+            spans.len(),
+            old.ops.len(),
+            "spans must align 1:1 with old.ops -- splice_changed_ops must only be called with spans \
+             produced by tessellating `old`"
+        );
+
+        let (prefix, suffix) = splice_alignment(old, new);
+
+        if prefix == 0 && suffix == 0 {
+            return None;
+        }
+
+        let old_middle = prefix..old.ops.len() - suffix;
+        let new_middle = prefix..new.ops.len() - suffix;
+
+        // Where the middle sits in the buffers today. An op's span can be empty
+        // (`Background`, or a geometry that tessellated to nothing), so the cut
+        // points are taken from the surrounding spans rather than from the first
+        // and last op of the middle: the end of the last retained prefix op, and
+        // the start of the first retained suffix op. With no prefix that is 0;
+        // with no suffix it is the buffer's end.
+        let cut_vertices = spans.get(prefix.wrapping_sub(1)).map_or(0, |s| s.vertices.end)
+            ..spans.get(old_middle.end).map_or(vertices, |s| s.vertices.start);
+        let cut_indices = spans.get(prefix.wrapping_sub(1)).map_or(0, |s| s.indices.end)
+            ..spans.get(old_middle.end).map_or(indices, |s| s.indices.start);
+        Some(Self { prefix, old_middle_end: old_middle.end, new_middle, cut_vertices, cut_indices })
+    }
+
+    /// The new plan's ops that replace the middle.
+    pub(crate) fn new_middle(&self) -> std::ops::Range<usize> {
+        self.new_middle.clone()
+    }
+
+    /// Tessellates the replacement run on its own. `append_ops` gives spans
+    /// relative to this fresh buffer; [`Self::apply`] rebases them onto the
+    /// real one.
+    pub(crate) fn tessellate(
+        &self,
+        new: &PaintPlan,
+        coord_scale: f32,
+        extent: u32,
+        subdivision: Subdivision,
+    ) -> (VertexBuffers<Vertex, u32>, Vec<OpSpan>) {
+        let new_middle = self.new_middle.clone();
+        let mut replacement: VertexBuffers<Vertex, u32> = VertexBuffers::new();
+        // Same reason as in `tessellate_plan_with_ranges`, and for the same
+        // price: this buffer is only ever tile-sized (a splice runs on a tile's
+        // plan, never the overlay's), so it is below the size that leaks -- but
+        // it is the same growth pattern from the same empty `Vec`, and the
+        // estimate costs one pass over the replacement ops' ring lengths.
+        reserve_for_ops(&mut replacement, &new.ops[new_middle.clone()], coord_scale, extent, subdivision);
+        let mut replacement_spans = Vec::with_capacity(new_middle.len());
+        // The SAME subdivision the whole mesh was baked with, not
+        // `Subdivision::NONE`: a spliced op must come out exactly as a full
+        // re-tessellation would, which is what
+        // `splicing_one_removed_op_matches_a_full_retessellation` pins, and a
+        // splice at a different granularity would leave one op unsubdivided in
+        // an otherwise subdivided tile.
+        append_ops(
+            &mut replacement,
+            &new.ops[new_middle],
+            coord_scale,
+            extent,
+            subdivision,
+            &mut replacement_spans,
+            // A splice runs on the UI thread inside one `set_feature_paint`
+            // call, synchronously, with nothing able to supersede it before it
+            // returns. There is no generation to poll and nothing to abort to.
+            &|| false,
+        );
+        (replacement, replacement_spans)
+    }
+
+    /// Cuts the middle out of `vertices` / `indices` and stitches the
+    /// replacement in, rebasing indices and spans. Generic over the vertex
+    /// so the compact kept mesh splices exactly as the 92-byte one does.
+    pub(crate) fn apply<V>(
+        &self,
+        vertices: &mut Vec<V>,
+        indices: &mut Vec<u32>,
+        spans: &mut Vec<OpSpan>,
+        replacement_vertices: Vec<V>,
+        replacement_indices: &[u32],
+        replacement_spans: &[OpSpan],
+    ) {
+        let cut_vertices = self.cut_vertices.clone();
+        let cut_indices = self.cut_indices.clone();
+        let vertex_delta = replacement_vertices.len() as isize - cut_vertices.len() as isize;
+        let index_delta = replacement_indices.len() as isize - cut_indices.len() as isize;
+        let vertex_base = cut_vertices.start;
+
+        // Every index the replacement emitted is relative to its own empty
+        // buffer, so it shifts by where the middle starts. Every index in the
+        // RETAINED SUFFIX still points at the vertex numbering from before the
+        // splice, so it shifts by however much the middle grew or shrank.
+        // Indices in the retained prefix address vertices below the cut and need
+        // no adjustment at all.
+        let rebased = replacement_indices.iter().map(|i| i + vertex_base as u32).collect::<Vec<u32>>();
+        vertices.splice(cut_vertices, replacement_vertices);
+        indices.splice(cut_indices.clone(), rebased);
+        let suffix_indices_start = (cut_indices.start as isize + replacement_indices.len() as isize) as usize;
+        for index in &mut indices[suffix_indices_start..] {
+            *index = (*index as isize + vertex_delta) as u32;
+        }
+
+        let shift = |range: &std::ops::Range<usize>, delta: isize| {
+            (range.start as isize + delta) as usize..(range.end as isize + delta) as usize
+        };
+        let spliced: Vec<OpSpan> = replacement_spans
+            .iter()
+            .map(|span| OpSpan {
+                vertices: shift(&span.vertices, vertex_base as isize),
+                indices: shift(&span.indices, cut_indices.start as isize),
+            })
+            .chain(spans[self.old_middle_end..].iter().map(|span| OpSpan {
+                vertices: shift(&span.vertices, vertex_delta),
+                indices: shift(&span.indices, index_delta),
+            }))
+            .collect();
+        spans.truncate(self.prefix);
+        spans.extend(spliced);
+    }
 }
 
 #[cfg(test)]
@@ -6260,3 +6429,36 @@ mod overlay_chunk_tests {
     }
 }
 
+
+#[cfg(test)]
+mod stepped_tests {
+    use super::*;
+
+    /// [`PlanTessellation`] stepped one op at a time gives the one-call
+    /// mesh and spans byte for byte, on a dense real tile at two zooms.
+    #[test]
+    fn a_stepped_tessellation_is_the_one_call_tessellation() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let bytes = std::fs::read(format!("{root}/benches/fixtures/shinjuku_z14.pbf")).expect("vendored Shinjuku tile");
+        let decoded = crate::mvt::decode(bytes).expect("fixture decodes");
+        let style_bytes = std::fs::read(format!("{root}/examples/liberty-style.json")).expect("liberty");
+        let style = crate::style_spec::parse_and_compile(&style_bytes).expect("liberty compiles");
+        let tile = crate::geo::TileId { z: 14, x: 14549, y: 6451 };
+        let sub = Subdivision::for_tile(tile);
+        for zoom in [14, 16] {
+            let plan = crate::style::match_tile(&decoded, &style, zoom);
+            let (want, want_spans) = tessellate_plan_with_ranges(&plan, crate::mvt::MVT_EXTENT, COORD_SCALE, sub);
+            let mut job = PlanTessellation::new(&plan, crate::mvt::MVT_EXTENT, COORD_SCALE, sub);
+            let mut steps = 0;
+            while !job.step(&plan, &|| true) {
+                steps += 1;
+            }
+            assert!(steps + 1 >= plan.ops.len(), "z{zoom}: one op a step");
+            let (got, got_spans) = job.finish();
+            assert_eq!(got_spans, want_spans, "z{zoom}: spans");
+            assert!(bytemuck::cast_slice::<_, u8>(&got.vertices) == bytemuck::cast_slice::<_, u8>(&want.vertices), "z{zoom}: vertices");
+            assert_eq!(got.indices, want.indices, "z{zoom}: indices");
+            assert_eq!(got.vertices.capacity(), want.vertices.capacity(), "z{zoom}: the same trim");
+        }
+    }
+}

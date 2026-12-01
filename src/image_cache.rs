@@ -22,7 +22,7 @@ pub(crate) fn read(dir: &Path, key: &str) -> Option<Vec<u8>> {
     let path = dir.join(key);
     let bytes = std::fs::read(&path).ok()?;
     if let Ok(file) = std::fs::File::options().write(true).open(&path) {
-        let _ = file.set_modified(std::time::SystemTime::now());
+        let _ = file.set_modified(crate::exec::SystemTime::now());
     }
     Some(bytes)
 }
@@ -57,7 +57,7 @@ const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// orphan and is deleted, a younger one may still be being written.
 pub(crate) fn sweep(dir: &Path, cap: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let now = std::time::SystemTime::now();
+    let now = crate::exec::SystemTime::now();
     let entries: Vec<std::fs::DirEntry> = entries.filter_map(Result::ok).collect();
     for e in entries.iter().filter(|e| e.file_name().to_string_lossy().starts_with(".partial-")) {
         let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > ORPHAN_AGE));
@@ -65,12 +65,12 @@ pub(crate) fn sweep(dir: &Path, cap: u64) {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+    let mut files: Vec<(crate::exec::SystemTime, u64, std::path::PathBuf)> = entries
         .iter()
         .filter(|e| !e.file_name().to_string_lossy().starts_with(".partial-"))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
-            meta.is_file().then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), e.path()))
+            meta.is_file().then(|| (meta.modified().unwrap_or(crate::exec::UNIX_EPOCH), meta.len(), e.path()))
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn the_cache_keeps_the_most_recently_used_entries_under_its_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let old = crate::exec::SystemTime::now() - std::time::Duration::from_secs(3600);
         for (i, key) in ["a", "b", "c"].iter().enumerate() {
             write(dir.path(), key, &[0u8; 100], u64::MAX).unwrap();
             let f = std::fs::File::options().write(true).open(dir.path().join(key)).unwrap();
@@ -118,7 +118,7 @@ mod tests {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
         let f = std::fs::File::options().write(true).open(dir.path().join(".partial-old")).unwrap();
-        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
+        f.set_modified(crate::exec::SystemTime::now() - std::time::Duration::from_secs(7200)).unwrap();
         sweep(dir.path(), u64::MAX);
         assert!(!dir.path().join(".partial-old").exists());
         assert!(dir.path().join(".partial-new").exists());

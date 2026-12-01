@@ -199,8 +199,19 @@ impl MapView {
 
 /// A job's IO, blocking: a local file or an http(s) range, or a
 /// ClickHouse POST (`fetch_native::execute`).
+#[cfg(not(target_arch = "wasm32"))]
 fn run_dot_job(job: DotJob) -> DotLanded {
     job.run(crate::overlay::dotgrid::fetch_native::execute)
+}
+
+/// In a `MapView` compiled for the browser the dot grids' blocking fetch
+/// has no transport yet (the standalone web shell has its own, async one):
+/// each job lands as a failed request.
+#[cfg(target_arch = "wasm32")]
+fn run_dot_job(job: DotJob) -> DotLanded {
+    job.run(|_| {
+        Err(crate::overlay::dotgrid::GridError::Io("dot grids are not fetched in a browser MapView yet".into()))
+    })
 }
 
 #[cfg(test)]
@@ -212,7 +223,9 @@ mod tests {
 
     struct Credited(&'static str);
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl crate::tile_source::TileSource for Credited {
         async fn fetch(&self, _tile: crate::geo::TileId) -> anyhow::Result<Option<Vec<u8>>> {
             Ok(None)
@@ -298,7 +311,7 @@ mod tests {
         map.update(&mut app, |v, cx| v.set_dot_density_source("pop", Arc::new(Failing(d)), DotStyle::default(), cx));
         let globe = crate::render::globe::GlobeCover::FLAT;
         // Every wanted key is asked for (four at a time) and fails.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = crate::exec::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             map.update(&mut app, |v, cx| {
                 v.dot_layers.frame(v.camera_control.camera(), &globe, crate::timing::Instant::now());
@@ -309,7 +322,7 @@ mod tests {
             if stats.tiles_wanted > 0 && stats.source_errors >= u64::from(stats.tiles_wanted) {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "the failures never all landed: {stats:?}");
+            assert!(crate::exec::Instant::now() < deadline, "the failures never all landed: {stats:?}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         map.update(&mut app, |v, _| {
@@ -319,7 +332,7 @@ mod tests {
             assert!(wait <= crate::overlay::dotgrid::layer::FAILED_BACKOFF && wait > std::time::Duration::from_secs(4));
             assert_eq!(v.dot_stats("pop").unwrap().last_error, Some("io"));
             // Past the backoff the keys are asked for again.
-            let later = crate::timing::Instant::from(std::time::Instant::now() + std::time::Duration::from_secs(6));
+            let later = crate::timing::Instant::from(crate::exec::Instant::now() + std::time::Duration::from_secs(6));
             assert!(v.dot_layers.frame(v.camera_control.camera(), &globe, later), "retried after the backoff");
         });
     }
@@ -456,7 +469,7 @@ mod tests {
         let mut app = gpui::TestAppContext::single();
         let map = map(&mut app);
         map.update(&mut app, |v, cx| v.set_dot_density_source("pop", ghsl_source(), DotStyle::default(), cx));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = crate::exec::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             map.update(&mut app, |v, cx| {
                 let globe = crate::render::globe::GlobeCover::FLAT;
@@ -471,7 +484,7 @@ mod tests {
                 assert_eq!(stats.source_errors, 0);
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "the dot layer did not settle in 20 s: {stats:?}");
+            assert!(crate::exec::Instant::now() < deadline, "the dot layer did not settle in 20 s: {stats:?}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }

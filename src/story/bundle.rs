@@ -723,7 +723,9 @@ mod tests {
     /// (review round 1).
     struct UncreditedFixture;
 
-    #[async_trait::async_trait]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl crate::tile_source::TileSource for UncreditedFixture {
         async fn fetch(&self, tile: crate::geo::TileId) -> anyhow::Result<Option<Vec<u8>>> {
             crate::story::fixture::FixtureSource.fetch(tile).await

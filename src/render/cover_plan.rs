@@ -1094,9 +1094,176 @@ pub fn split_basemap_and_building_tiles<'a, G>(
     (flat, buildings)
 }
 
+/// The resident GPU tiles a shell evicts to hold `cap`, given what it must
+/// keep: nothing while at most `cap` are resident; else every tile in none
+/// of `cover`, `retained` and `next_zoom`, and then, while still over
+/// `cap`, the tiles only `next_zoom` holds (a prefetch of the next zoom,
+/// not drawn yet), farthest first (`next_zoom` is nearest first). A tile of
+/// the cover or of `retained` (stand-ins, the coarse cover) is never
+/// evicted here, so the cap is exceeded only when those alone exceed it.
+///
+/// Without the second step the next zoom's cover, kept from eviction so its
+/// decoded tiles survive to their bake, let `gpu_tiles` pass the cap by
+/// about one cover.
+#[must_use]
+pub fn gpu_tiles_to_evict(
+    resident: impl IntoIterator<Item = TileId>,
+    cap: usize,
+    cover: &[TileId],
+    retained: &std::collections::HashSet<TileId>,
+    next_zoom: &[TileId],
+) -> Vec<TileId> {
+    let resident: Vec<TileId> = resident.into_iter().collect();
+    if resident.len() <= cap {
+        return Vec::new();
+    }
+    let drawn: std::collections::HashSet<TileId> = cover.iter().chain(retained.iter()).copied().collect();
+    let next: std::collections::HashSet<TileId> = next_zoom.iter().copied().collect();
+    let resident_set: std::collections::HashSet<TileId> = resident.iter().copied().collect();
+    let mut evict: Vec<TileId> = resident.iter().copied().filter(|t| !drawn.contains(t) && !next.contains(t)).collect();
+    let mut left = resident.len() - evict.len();
+    for &t in next_zoom.iter().rev() {
+        if left <= cap {
+            break;
+        }
+        if resident_set.contains(&t) && !drawn.contains(&t) {
+            evict.push(t);
+            left -= 1;
+        }
+    }
+    evict
+}
+
+/// How many NEW next-zoom meshes a shell may start without pushing the
+/// tiles [`gpu_tiles_to_evict`] keeps past `cap`: `cap` less the resident
+/// tiles of `cover`, `retained` or `next_zoom`. Stale resident tiles (in
+/// none of them) do not count: [`gpu_tiles_to_evict`] drops them first
+/// once the new mesh puts the resident count over `cap`.
+///
+/// Gating on `resident.len() < cap` instead stalls the prefetch after a
+/// pan: the stale tiles hold the count at `cap`, eviction only runs above
+/// it, so no next-zoom mesh starts and the crossing finds the new zoom
+/// unbaked.
+#[must_use]
+pub fn next_zoom_room(
+    resident: impl IntoIterator<Item = TileId>,
+    cap: usize,
+    cover: &[TileId],
+    retained: &std::collections::HashSet<TileId>,
+    next_zoom: &[TileId],
+) -> usize {
+    let kept: std::collections::HashSet<TileId> =
+        cover.iter().chain(retained.iter()).chain(next_zoom.iter()).copied().collect();
+    cap.saturating_sub(resident.into_iter().filter(|t| kept.contains(t)).count())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn t(x: u32) -> TileId {
+        TileId { z: 14, x, y: 0 }
+    }
+
+    #[test]
+    fn eviction_holds_the_cap_by_dropping_next_zoom_prefetch_tiles_farthest_first() {
+        let cover: Vec<TileId> = (0..4).map(t).collect();
+        let retained: std::collections::HashSet<TileId> = [t(10), t(11)].into_iter().collect();
+        // Nearest first: 20 is nearest, 25 farthest.
+        let next: Vec<TileId> = (20..26).map(t).collect();
+        let stale = [t(30), t(31)];
+        let resident: Vec<TileId> = cover.iter().chain(&[t(10), t(11)]).chain(&next).chain(&stale).copied().collect();
+        assert_eq!(resident.len(), 14);
+        assert!(gpu_tiles_to_evict(resident.clone(), 14, &cover, &retained, &next).is_empty(), "at the cap: nothing");
+        let evict = gpu_tiles_to_evict(resident.clone(), 13, &cover, &retained, &next);
+        assert_eq!(evict, vec![t(30), t(31)], "the stale tiles go first, and that is enough");
+        let evict = gpu_tiles_to_evict(resident.clone(), 9, &cover, &retained, &next);
+        assert_eq!(evict, vec![t(30), t(31), t(25), t(24), t(23)], "then the farthest next-zoom tiles, to the cap");
+        assert_eq!(resident.len() - evict.len(), 9, "the cap holds");
+        // The drawn set alone over the cap: everything else goes, they stay.
+        let evict = gpu_tiles_to_evict(resident.clone(), 3, &cover, &retained, &next);
+        assert_eq!(evict.len(), 8);
+        assert!(evict.iter().all(|e| !cover.contains(e) && !retained.contains(e)));
+    }
+
+    /// Review round 2, finding 1: after a pan the stale tiles hold
+    /// `gpu_tiles` at the cap. Gated on `len < cap` the next zoom never
+    /// started a mesh (eviction runs only above the cap); gated on
+    /// [`next_zoom_room`] every next-zoom tile is baked, the stale tiles
+    /// make way, and the cap holds after each frame's eviction.
+    #[test]
+    fn a_pan_then_zoom_bakes_the_next_zoom_and_evicts_the_stale_tiles() {
+        let cap = 96;
+        // The cover and retained set after the pan: 40 tiles.
+        let cover: Vec<TileId> = (0..30).map(t).collect();
+        let retained: std::collections::HashSet<TileId> = (100..110).map(t).collect();
+        // Before the pan: 56 tiles the camera has left.
+        let stale: Vec<TileId> = (200..256).map(t).collect();
+        let mut resident: std::collections::HashSet<TileId> =
+            cover.iter().chain(retained.iter()).chain(stale.iter()).copied().collect();
+        assert_eq!(resident.len(), cap, "precondition: at the cap");
+        // The next zoom's cover, nearest first.
+        let next: Vec<TileId> = (300..320).map(t).collect();
+        assert!(resident.len() >= cap, "the old gate: no room, no next-zoom mesh would start");
+
+        // Frames: each starts the next-zoom meshes it has room for (one a
+        // frame, as the web bake installs), then evicts.
+        let mut frames = 0;
+        while next.iter().any(|n| !resident.contains(n)) {
+            frames += 1;
+            assert!(frames < 100, "the prefetch stalled");
+            let room = next_zoom_room(resident.iter().copied(), cap, &cover, &retained, &next);
+            assert!(room > 0, "room while stale tiles can make way");
+            let n = *next.iter().find(|n| !resident.contains(n)).expect("one left");
+            resident.insert(n);
+            for e in gpu_tiles_to_evict(resident.iter().copied(), cap, &cover, &retained, &next) {
+                resident.remove(&e);
+            }
+            assert!(resident.len() <= cap, "the cap holds after the eviction");
+        }
+        assert!(next.iter().all(|n| resident.contains(n)), "every next-zoom tile baked before the crossing");
+        assert!(cover.iter().chain(retained.iter()).all(|c| resident.contains(c)), "nothing drawn was evicted");
+        assert_eq!(frames, next.len(), "one bake a frame, none redone");
+
+        // With the cap full of tiles that are kept, there is no room: a
+        // new mesh would only evict a next-zoom tile again.
+        let full: Vec<TileId> = (400..496).map(t).collect();
+        assert_eq!(next_zoom_room(full.iter().copied(), cap, &full, &retained, &next), 0);
+    }
+
+    /// Review round 2, finding 2: the eviction takes the farthest
+    /// next-zoom tiles from the BACK of `next_zoom`, so the list must be
+    /// nearest first ([`nearest_first`]), not the cover's row-major order.
+    /// With bearing and pitch the two orders disagree.
+    #[test]
+    fn next_zoom_eviction_drops_the_farthest_tiles_under_bearing_and_pitch() {
+        let camera = manhattan_60();
+        let mut ahead = camera;
+        ahead.zoom = 17.0;
+        let mut raw = flat_cover(&ahead, 17).tiles;
+        raw.sort_by_key(|t| (t.x, t.y));
+        assert!(raw.len() >= 8, "precondition: a next-zoom cover ({})", raw.len());
+        let sorted = nearest_first(&raw, &camera);
+        assert_ne!(sorted, raw, "precondition: the orders differ under bearing and pitch");
+        let none = std::collections::HashSet::new();
+        let k = raw.len() / 3;
+        let cap = raw.len() - k;
+        let evicted = gpu_tiles_to_evict(raw.iter().copied(), cap, &[], &none, &sorted);
+        assert_eq!(evicted.len(), k);
+        let eye = crate::render::camera::eye_ground_point(&camera);
+        let far = |t: &TileId| ground_distance_to_tile(*t, eye);
+        let nearest_evicted = evicted.iter().map(far).fold(f64::INFINITY, f64::min);
+        let farthest_kept =
+            raw.iter().filter(|t| !evicted.contains(t)).map(far).fold(f64::NEG_INFINITY, f64::max);
+        assert!(nearest_evicted >= farthest_kept, "every evicted tile is at least as far as every kept one");
+        // The row-major list would have evicted others.
+        let by_xy = gpu_tiles_to_evict(raw.iter().copied(), cap, &[], &none, &raw);
+        assert_ne!(
+            by_xy.iter().copied().collect::<std::collections::HashSet<_>>(),
+            evicted.iter().copied().collect::<std::collections::HashSet<_>>(),
+            "the unsorted list evicts by (x, y), not by distance"
+        );
+    }
 
     fn manhattan_60() -> Camera {
         Camera {

@@ -710,7 +710,7 @@ mod tests {
         let p = DensityBundlingParams { spacing: 1.0 / 400.0, grid: 512, ..DensityBundlingParams::default() };
         let mut best = f64::INFINITY;
         for _ in 0..3 {
-            let t = std::time::Instant::now();
+            let t = crate::exec::Instant::now();
             let out = bundle_density(&edges, &weights, p);
             best = best.min(t.elapsed().as_secs_f64() * 1e3);
             assert_eq!(out.len(), 10_000);

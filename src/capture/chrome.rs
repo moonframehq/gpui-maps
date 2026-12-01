@@ -287,7 +287,7 @@ impl StoryGpu {
                     // several times smaller (Task 12 review F12).
                     let levels = premipped
                         .and_then(|lookup| lookup(&img.image))
-                        .unwrap_or_else(|| std::sync::Arc::new(crate::story::media::mip_chain(&img.image)));
+                        .unwrap_or_else(|| std::sync::Arc::new(crate::story::mips::mip_chain(&img.image)));
                     if let Some(bind_group) = self.icons.upload_mipped(ctx, &levels) {
                         self.images.push((*key, std::sync::Arc::clone(&img.image), bind_group));
                     }

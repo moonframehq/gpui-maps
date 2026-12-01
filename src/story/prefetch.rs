@@ -58,7 +58,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::exec::Instant;
 
 use crate::capture::{CaptureRequest, TileStore};
 use crate::geo::TileId;

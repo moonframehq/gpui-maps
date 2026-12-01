@@ -9,6 +9,7 @@ pub mod http;
 /// feature: the module needs a file system and links SQLite.
 #[cfg(all(feature = "mbtiles", not(target_arch = "wasm32")))]
 pub mod mbtiles;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pmtiles;
 /// OGC WMS as a raster source: a `GetMap` per tile.
 pub mod wms;
@@ -30,7 +31,8 @@ pub const DEFAULT_MAX_ZOOM: u8 = 22;
 // async_trait marks each method #[must_use] on a future that already is;
 // clippy 1.99's double_must_use reads the expansion, not this source.
 #[allow(clippy::double_must_use)]
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait TileSource: Send + Sync {
     /// The bytes for `tile`, or `Ok(None)` when this source has no data
     /// there and that is not a problem.
@@ -106,7 +108,7 @@ pub trait TileSource: Send + Sync {
         // did this map pull down", imagery included.
         #[cfg(feature = "probe")]
         crate::render::note_tile_fetch_bytes(bytes.len());
-        tokio::task::spawn_blocking(move || crate::raster::decode_tile_at(&bytes, tile_size, tile).map(Some))
+        crate::exec::spawn_blocking(move || crate::raster::decode_tile_at(&bytes, tile_size, tile).map(Some))
             .await
             .map_err(|join_err| anyhow::anyhow!("raster tile decode task panicked: {join_err}"))?
     }
@@ -209,7 +211,9 @@ pub fn attribution_text(html: &str) -> String {
 /// their own data and need no basemap tiles at all.
 pub struct EmptyTileSource;
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl TileSource for EmptyTileSource {
     /// Absence for every tile, which is the literal truth about a source
     /// that holds none -- not an error.

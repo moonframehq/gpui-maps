@@ -903,11 +903,12 @@ pub(crate) type LabelDraw = (LabelKey, f32, f32, style::Rgba, f32, style::Rgba, 
 ///
 /// The text rides along with the quads because `LabelCensus::texts` is the
 /// native-vs-browser parity instrument and a street name that stopped
-/// travelling as a `LabelDraw` would silently drop out of it. It costs the
-/// same one `String` per placed label that `LabelKey` already costs.
+/// travelling as a `LabelDraw` would silently drop out of it. It is the
+/// shape cache's own copy of the text (the `Arc` its [`LabelKey`] holds),
+/// so it costs no allocation per frame.
 pub(crate) struct GlyphRunDraw {
     /// What these quads spell.
-    pub(crate) text: String,
+    pub(crate) text: std::sync::Arc<str>,
     /// One entry per glyph WITH INK, in reading order -- a space rasters to
     /// nothing and gets no quad (see `GlyphAtlas::get_or_raster`), so this
     /// is shorter than the label's glyph count whenever it has spaces.
@@ -948,6 +949,10 @@ pub(crate) struct SymbolCandidate {
     /// and for an overlay feature that did not opt out. See that field's own
     /// doc comment for why an overlay feature ever would.
     pub(crate) text_clip_behind_icons: bool,
+    /// An overlay symbol's identity for `render::label_fade`
+    /// ([`overlay_fade_tag`], [`line_symbol_fade_tag`]); `None` for every
+    /// basemap symbol.
+    pub(crate) fade_tag: Option<u64>,
     /// Where this symbol's FEATURE sits on screen, in LOGICAL pixels -- the
     /// projected anchor, before `text-offset`, `text-anchor` or an icon
     /// moved the drawing off it. Read only by [`CrossLayerTextVeto`]; `None`
@@ -1051,7 +1056,7 @@ impl<'a> CrossLayerTextVeto<'a> {
                 if key.0.is_empty() {
                     return None;
                 }
-                Some((key.0.as_str(), x, y, candidate.placement.layer_index))
+                Some((&*key.0, x, y, candidate.placement.layer_index))
             })
             .collect();
         Self { entries, placed_by_text: HashMap::new() }
@@ -1132,6 +1137,7 @@ pub(crate) fn place_visible_symbols(candidates: Vec<SymbolCandidate>, index: &mu
             glyphs: candidate.glyphs,
             text_box: candidate.text_box,
             text_clip: None,
+            fade_tag: candidate.fade_tag,
             text_clip_behind_icons: candidate.text_clip_behind_icons,
         });
     }
@@ -1169,6 +1175,10 @@ pub(crate) struct DrawnSymbol {
     pub(crate) text_clip: Option<CollisionBox>,
     /// See `SymbolCandidate`'s own field of the same name.
     pub(crate) text_clip_behind_icons: bool,
+    /// An overlay symbol's identity for `render::label_fade`
+    /// ([`overlay_fade_tag`], [`line_symbol_fade_tag`]); `None` for every
+    /// basemap symbol.
+    pub(crate) fade_tag: Option<u64>,
 }
 
 /// Clips each label to the part of it a later billboard does NOT cover.
@@ -1211,6 +1221,49 @@ pub(crate) struct DrawnSymbol {
 /// being clipped; the symbol's own icon still blocks a neighbour that has
 /// not opted out, unchanged.
 pub(crate) fn clip_labels_behind_later_icons(symbols: &mut [DrawnSymbol]) {
+    if symbols.len() > CLIP_GRID_MIN_SYMBOLS {
+        clip_labels_behind_later_icons_grid(symbols);
+        return;
+    }
+    clip_labels_behind_later_icons_scan(symbols);
+}
+
+/// Above this many symbols the clip goes through a grid of icon boxes.
+const CLIP_GRID_MIN_SYMBOLS: usize = 64;
+/// The icon grid's cell, in physical pixels.
+const CLIP_GRID_CELL_PX: f32 = 64.0;
+
+/// [`clip_labels_behind_later_icons`] by a grid: the same result. The clip
+/// only ever shrinks, so every icon the full scan shrinks it by intersects
+/// the label's original box; the grid finds exactly those icons, and they
+/// are applied in the scan's order (ascending index). The scan is
+/// quadratic: 3,750 numbered stop pins were 7M box tests a frame.
+fn clip_labels_behind_later_icons_grid(symbols: &mut [DrawnSymbol]) {
+    let cell_range = |b: &CollisionBox| {
+        let c = |v: f32| (v / CLIP_GRID_CELL_PX).floor().clamp(-1e6, 1e6) as i32;
+        (c(b.left), c(b.top), c(b.right), c(b.bottom))
+    };
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<u32>> = std::collections::HashMap::new();
+    for (j, symbol) in symbols.iter().enumerate() {
+        let Some(icon) = symbol.icon_box else { continue };
+        let (x0, y0, x1, y1) = cell_range(&icon);
+        // A huge box (a full-screen icon) would fill the grid: give the
+        // scan the job instead.
+        if (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1) > 256 {
+            clip_labels_behind_later_icons_scan(symbols);
+            return;
+        }
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                grid.entry((gx, gy)).or_default().push(j as u32);
+            }
+        }
+    }
+    // Per label: the cells under its box, each a list of icon indices in
+    // ascending order (inserted that way), merged lazily from just past
+    // the label's own index, so the walk stops where the scan's `break`
+    // does instead of gathering every later icon in the cells first.
+    let mut cursors: Vec<(&[u32], usize)> = Vec::new();
     for i in 0..symbols.len() {
         let Some(text_box) = symbols[i].text_box else { continue };
         if symbols[i].text.is_none() {
@@ -1220,9 +1273,50 @@ pub(crate) fn clip_labels_behind_later_icons(symbols: &mut [DrawnSymbol]) {
             symbols[i].text_clip = Some(text_box);
             continue;
         }
+        let (x0, y0, x1, y1) = cell_range(&text_box);
+        if (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1) > 64 {
+            // A label box this large is not worth a cell walk.
+            let clip = clip_against(symbols, text_box, i + 1..symbols.len());
+            symbols[i].text_clip = Some(clip);
+            continue;
+        }
+        cursors.clear();
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                if let Some(cell) = grid.get(&(gx, gy)) {
+                    let from = cell.partition_point(|&j| j as usize <= i);
+                    if from < cell.len() {
+                        cursors.push((cell.as_slice(), from));
+                    }
+                }
+            }
+        }
+        // In a pile of pins (a whole fleet in a few pixels, zoomed out) the
+        // cells hold most of what follows anyway, and the scan's straight
+        // walk beats the merge: hand it over.
+        let in_cells: usize = cursors.iter().map(|(cell, at)| cell.len() - at).sum();
+        if in_cells * 4 > symbols.len() - i {
+            let clip = clip_against(symbols, text_box, i + 1..symbols.len());
+            symbols[i].text_clip = Some(clip);
+            continue;
+        }
         let mut clip = text_box;
-        for later in &symbols[i + 1..] {
-            let Some(icon) = later.icon_box else { continue };
+        let mut last: Option<u32> = None;
+        // The smallest next index over the cells; an icon in several cells
+        // comes up once per cell, so skip repeats.
+        while let Some((k, j)) = cursors
+            .iter()
+            .enumerate()
+            .filter(|(_, (cell, at))| *at < cell.len())
+            .map(|(k, (cell, at))| (k, cell[*at]))
+            .min_by_key(|&(_, j)| j)
+        {
+            cursors[k].1 += 1;
+            if last == Some(j) {
+                continue;
+            }
+            last = Some(j);
+            let Some(icon) = symbols[j as usize].icon_box else { continue };
             if !icon.intersects(&clip) {
                 continue;
             }
@@ -1231,6 +1325,38 @@ pub(crate) fn clip_labels_behind_later_icons(symbols: &mut [DrawnSymbol]) {
                 break;
             }
         }
+        symbols[i].text_clip = Some(clip);
+    }
+}
+
+/// The scan's inner loop for one label: its box, shrunk by every icon in
+/// `later`, in order.
+fn clip_against(symbols: &[DrawnSymbol], text_box: CollisionBox, later: std::ops::Range<usize>) -> CollisionBox {
+    let mut clip = text_box;
+    for later in &symbols[later] {
+        let Some(icon) = later.icon_box else { continue };
+        if !icon.intersects(&clip) {
+            continue;
+        }
+        clip = shrink_away_from(clip, icon);
+        if clip.right <= clip.left || clip.bottom <= clip.top {
+            break;
+        }
+    }
+    clip
+}
+
+pub(crate) fn clip_labels_behind_later_icons_scan(symbols: &mut [DrawnSymbol]) {
+    for i in 0..symbols.len() {
+        let Some(text_box) = symbols[i].text_box else { continue };
+        if symbols[i].text.is_none() {
+            continue;
+        }
+        if !symbols[i].text_clip_behind_icons {
+            symbols[i].text_clip = Some(text_box);
+            continue;
+        }
+        let clip = clip_against(symbols, text_box, i + 1..symbols.len());
         symbols[i].text_clip = Some(clip);
     }
 }
@@ -1590,6 +1716,13 @@ pub(crate) fn symbol_visible_at_zoom(min_zoom: Option<f32>, camera_zoom: f64) ->
         Some(min_zoom) => camera_zoom >= min_zoom as f64,
         None => true,
     }
+}
+
+/// [`symbol_visible_at_zoom`] with the feature's `max_zoom` too: drawn
+/// from `min_zoom` up to, not including, `max_zoom` (Mapbox's
+/// `minzoom`/`maxzoom` rule).
+pub(crate) fn symbol_visible_in_zoom_range(min_zoom: Option<f32>, max_zoom: Option<f32>, camera_zoom: f64) -> bool {
+    symbol_visible_at_zoom(min_zoom, camera_zoom) && max_zoom.is_none_or(|max_zoom| camera_zoom < f64::from(max_zoom))
 }
 
 /// The `(dx, dy)` PHYSICAL-pixel offsets at which one label's halo copies are
@@ -2054,7 +2187,11 @@ pub(crate) const LABEL_SHAPE_CACHE_MAX_ENTRIES: usize = 1024;
 /// It is in the same physical-pixel space as the `Metrics` the buffer was
 /// shaped with, which is exactly what `text_area_origin` expects.
 pub(crate) struct ShapedLabel {
-    pub(crate) buffer: glyphon::Buffer,
+    /// The shaped text. Boxed so an entry of [`LabelShapeCache::entries`]
+    /// is small: a hit reads the key and the measurements beside it, never
+    /// the buffer, and the buffer inline made each entry several cache
+    /// lines wide.
+    pub(crate) buffer: Box<glyphon::Buffer>,
     /// The widest line's width, in physical pixels -- the maximum
     /// `LayoutRun::line_w` over every run, not the first run's.
     pub(crate) measured_width: f32,
@@ -2099,6 +2236,19 @@ pub(crate) struct ShapedLabel {
     pub(crate) cost_ms: f32,
     /// [`LabelShapeCache`]'s frame counter when this label was last drawn.
     pub(crate) last_used: u64,
+    /// The frame a label warm ([`LabelWarm`]) last asked for this label:
+    /// past [`LABEL_WARM_KEEP_MAX`] the trim still keeps what the running
+    /// warm shaped, and drops only the labels earlier frames drew.
+    warmed_at: Option<u64>,
+    /// [`line_glyphs`] of [`Self::buffer`], read once on the miss that
+    /// shaped it. A line-placed label reads it on every frame, and
+    /// rebuilding it was one `Vec` and a walk of the run per label per
+    /// frame. Shared, so a hit hands it out without a copy.
+    line_glyphs: std::sync::Arc<[LineGlyph]>,
+    /// The text of this entry's key, shared with the key: what
+    /// [`LabelShapeCache::measure`] hands out so the symbol pass builds the
+    /// label's [`LabelKey`] without copying the text.
+    text: std::sync::Arc<str>,
 }
 
 /// Shaping at or above this cost marks a label as expensive to rebuild, and
@@ -2110,6 +2260,353 @@ pub(crate) const EXPENSIVE_SHAPE_MS: f32 = 0.5;
 /// next to [`LABEL_SHAPE_CACHE_MAX_ENTRIES`]: fallback-heavy labels are a
 /// few per screen, and this bounds what they can hold.
 pub(crate) const EXPENSIVE_SHAPES_KEPT: usize = 256;
+
+/// The most entries [`LabelShapeCache`] holds before a warm's keep
+/// ([`LabelShapeCache::keep_since`]) yields to the plain trim: three times
+/// [`LABEL_SHAPE_CACHE_MAX_ENTRIES`], room for the bucket on screen and the
+/// one ahead (Tokyo z14: about 1,000 each).
+pub(crate) const LABEL_WARM_KEEP_MAX: usize = 3 * LABEL_SHAPE_CACHE_MAX_ENTRIES;
+
+/// What one shaped label holds on the heap (its glyphon buffer, line
+/// glyphs, text and key): about 10 KB, measured native over 4,000 Tokyo-
+/// like labels, Latin and Japanese, a third wrapped
+/// (`label_warm_tests::measure_shaped_label_bytes`, 2026-11-19).
+#[cfg_attr(not(any(target_arch = "wasm32", target_os = "ios")), allow(dead_code))]
+pub(crate) const SHAPED_LABEL_BYTES: usize = 10 * 1024;
+
+/// What the warm's keep may hold past [`LABEL_WARM_KEEP_MAX`] on a browser
+/// or a phone: 40 MB, about 4,000 labels. Native keeps up to 8 times the
+/// cache (about 80 MB, for a dense pitched view at DPR 1.5, issue 09).
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+const LABEL_WARM_KEEP_HARD_BYTES: usize = 40 << 20;
+
+/// Past this many entries the trim drops what a warm shaped too, and the
+/// warm walks its tiles again ([`LabelShapeCache::warm_trimmed`]).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+pub(crate) const LABEL_WARM_KEEP_HARD_MAX: usize = 8 * LABEL_SHAPE_CACHE_MAX_ENTRIES;
+/// Past this many entries the trim drops what a warm shaped too, and the
+/// warm walks its tiles again ([`LabelShapeCache::warm_trimmed`]): the
+/// byte budget's worth of labels, at least [`LABEL_WARM_KEEP_MAX`].
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+pub(crate) const LABEL_WARM_KEEP_HARD_MAX: usize = {
+    let by_bytes = LABEL_WARM_KEEP_HARD_BYTES / SHAPED_LABEL_BYTES;
+    if by_bytes > LABEL_WARM_KEEP_MAX { by_bytes } else { LABEL_WARM_KEEP_MAX }
+};
+
+/// The frame time the label warm ([`LabelWarm`]) fills up to: a frame that
+/// spent less than this on its own work shapes the coming bucket's labels
+/// for the rest, within [`LABEL_WARM_MIN`]..=[`LABEL_WARM_MAX`]. The
+/// crossing frame shaped 380-850 Tokyo labels at once (10-19 ms native, 25-
+/// 30 us a label), and a zoom-in has its next bucket's tiles from about 0.75
+/// of the way (the next-zoom prefetch starts at 0.7): 8 to 10 frames of a
+/// slow zoom, fewer of a fast one.
+pub(crate) const LABEL_WARM_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+/// The least a frame of a warm shapes for, however long its own work was.
+pub(crate) const LABEL_WARM_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+/// The most a frame of a warm shapes for.
+pub(crate) const LABEL_WARM_MAX: std::time::Duration = std::time::Duration::from_millis(6);
+
+/// [`LABEL_WARM_FRAME`] as a share of a 60 Hz frame interval (0.48).
+pub(crate) const LABEL_WARM_FRAME_SHARE: f64 = LABEL_WARM_FRAME.as_secs_f64() * 60.0;
+
+/// The warm's budget for a frame that has run for `elapsed` so far, on a
+/// display whose frames come every `frame_interval` (a 120 Hz display has
+/// half the room of a 60 Hz one): the warm fills up to
+/// [`LABEL_WARM_FRAME_SHARE`] of the interval, [`LABEL_WARM_FRAME`] at
+/// 60 Hz. Native and the browser both pass their measured
+/// [`FrameInterval`].
+pub(crate) fn label_warm_budget_in(elapsed: std::time::Duration, frame_interval: std::time::Duration) -> std::time::Duration {
+    frame_interval.mul_f64(LABEL_WARM_FRAME_SHARE).saturating_sub(elapsed).clamp(LABEL_WARM_MIN, LABEL_WARM_MAX)
+}
+
+/// What one label costs [`LabelWarm::run`] at most, for its shape count
+/// cap: 25-30 us measured native (issue 09), so the cap is about the time
+/// budget's worth of labels. A browser's `performance.now()` can be as
+/// coarse as 0.1-1 ms, which alone would let a frame overrun its budget.
+pub(crate) const LABEL_WARM_SHAPE_COST: std::time::Duration = std::time::Duration::from_micros(25);
+
+/// The most labels [`LabelWarm::run`] shapes in a frame with `budget`; at
+/// least one.
+pub(crate) fn label_warm_shape_cap(budget: std::time::Duration) -> usize {
+    ((budget.as_nanos() / LABEL_WARM_SHAPE_COST.as_nanos()) as usize).max(1)
+}
+
+/// The interval between a shell's frames, as an average of the recent ones
+/// (a pause longer than [`FrameInterval::GAP_MS`] is not a frame interval
+/// and is left out). Starts at 60 Hz.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FrameInterval {
+    last: Option<crate::timing::Instant>,
+    average_ms: Option<f64>,
+}
+
+impl FrameInterval {
+    /// Longer than this between two ticks is an idle map, not a frame.
+    pub(crate) const GAP_MS: f64 = 50.0;
+
+    /// Records a frame at `now`.
+    pub(crate) fn tick(&mut self, now: crate::timing::Instant) {
+        if let Some(last) = self.last.replace(now) {
+            let delta = now.duration_since(last).as_secs_f64() * 1e3;
+            if delta > 1.0 && delta <= Self::GAP_MS {
+                self.average_ms = Some(self.average_ms.map_or(delta, |avg| avg + (delta - avg) * 0.1));
+            }
+        }
+    }
+
+    /// The average interval, 1/60 s until there is one.
+    pub(crate) fn interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.average_ms.unwrap_or(1000.0 / 60.0) / 1e3)
+    }
+}
+
+/// How far into a zoom bucket a zoom-in starts warming the next one (and a
+/// zoom-out, mirrored, the one below): half way.
+pub(crate) const LABEL_WARM_FROM_FRACT: f64 = 0.5;
+
+/// How long after the last zoom change a warm lives on. A pinch or a wheel
+/// zoom delivers frames whose zoom did not move between its events (and
+/// pauses between wheel notches); ending the warm on the first one let the
+/// next trim drop every label it shaped. A time and not a frame count: a
+/// native shell draws on demand, so a zoom that stops draws no frame to
+/// count, and a 120 Hz browser counts twice as fast as a 60 Hz one. The
+/// shells draw one frame at its end ([`LabelWarm::grace_left`]), which
+/// ends the warm and lets go of what it holds.
+pub(crate) const LABEL_WARM_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A label's text size in physical pixels: `text_size` (the plan's, resolved
+/// at the bucket's zoom) times the frame's size scale times the anchor's
+/// perspective ratio, in that grouping. The shape-cache key holds the
+/// result's bits, so `basemap_candidate` and [`LabelWarm::run`] must both
+/// compute it here: `(a * b) * c` and `a * (b * c)` differ in the last bit
+/// for a pitched map or a scale factor that is not a power of two.
+#[inline]
+pub(crate) fn label_physical_text_size(text_size: f32, size_scale: f32, perspective_ratio: f32) -> f32 {
+    text_size * label_symbol_scale(size_scale, perspective_ratio)
+}
+
+/// The scale `basemap_candidate` sizes a symbol (icon and text) by: the
+/// frame's size scale times the anchor's perspective ratio.
+#[inline]
+pub(crate) fn label_symbol_scale(size_scale: f32, perspective_ratio: f32) -> f32 {
+    size_scale * perspective_ratio
+}
+
+/// The camera zoom the label warm projects and covers the bucket `target`
+/// at, for a camera now at `zoom`. Zooming in, the crossing frame is at
+/// `target` itself. Zooming out, the crossing frame is just below
+/// `target + 1` (a bucket is `zoom.floor()`): the cover and the cull of a
+/// camera at `target` would be four times the area and the warm's keys
+/// would miss the screen the crossing frame shows.
+pub(crate) fn label_warm_zoom(target: u8, zoom: f64) -> f64 {
+    if f64::from(target) > zoom {
+        f64::from(target)
+    } else {
+        // The largest zoom whose bucket is still `target`, with room for
+        // the f64 rounding of the camera math.
+        f64::from(target) + 1.0 - 1.0 / 1024.0
+    }
+}
+
+/// Shapes the labels of the next zoom bucket while the camera zooms toward
+/// it, a budget a frame, so the frame that crosses the integer zoom finds
+/// them in [`LabelShapeCache`] instead of shaping them all at once.
+///
+/// A label's text size is resolved at the bucket's zoom
+/// (`style::match_tile_symbols`), so a crossing gives every label a new
+/// shape-cache key, and new tiles bring new labels: the Tokyo zoom sweep's
+/// z14.0 and z15.0 frames shaped 380-850 labels in one frame (10-11 ms of a
+/// 17-26 ms frame). The cache is a memo, so what is drawn does not change:
+/// only which frame pays for the shaping.
+///
+/// While the camera zooms in past [`LABEL_WARM_FROM_FRACT`] of a bucket the
+/// target is the bucket above; while it zooms out below `1 -` that, the
+/// bucket below. A warm outlives [`LABEL_WARM_GRACE`] without a zoom change
+/// and a turn back that stays on its side of the half; it
+/// ends at the crossing, on a longer pause, or when the zoom turns back
+/// past the half (which targets the other bucket). A pan or a
+/// settled map with no warm running warms nothing and keeps the plain trim. Each shell hands [`Self::run`] the
+/// target bucket's tiles and symbol plans; a tile is walked once a target
+/// (the walk resumes where the budget stopped it).
+#[derive(Debug, Default)]
+pub(crate) struct LabelWarm {
+    /// The camera zoom of the last frame [`Self::target`] saw.
+    last_zoom: Option<f64>,
+    /// The bucket being warmed, and whether the last frame warmed it.
+    target: Option<u8>,
+    active: bool,
+    /// When the zoom last changed.
+    last_moved: Option<crate::timing::Instant>,
+    /// Tiles whose labels are all warm for `target`.
+    done: HashSet<TileId>,
+    /// Where the budget stopped: a tile and the feature to resume at.
+    cursor: Option<(TileId, usize)>,
+    /// Labels shaped ahead, over the map's life (probe and tests).
+    pub(crate) shaped: usize,
+}
+
+impl LabelWarm {
+    /// This frame's target bucket for a camera at `zoom`, or `None` when
+    /// no warm runs (or `allowed` is false: a globe frame, a story frame).
+    /// A running warm keeps its target for [`LABEL_WARM_GRACE`] without a
+    /// zoom change and over a turn back that stays on its side of the half
+    /// (see [`Self::held`]). A new target, or a target taken up again after
+    /// the warm ended, starts the walk over.
+    pub(crate) fn target(&mut self, zoom: f64, allowed: bool) -> Option<u8> {
+        self.target_at(zoom, allowed, crate::timing::Instant::now())
+    }
+
+    /// [`Self::target`] for a frame at `now`.
+    pub(crate) fn target_at(&mut self, zoom: f64, allowed: bool, now: crate::timing::Instant) -> Option<u8> {
+        let last = self.last_zoom.replace(zoom);
+        let moved = match last {
+            Some(l) if l.is_finite() && zoom.is_finite() => zoom - l,
+            _ => 0.0,
+        };
+        if moved != 0.0 {
+            self.last_moved = Some(now);
+        }
+        let bucket = zoom.floor();
+        let fract = zoom - bucket;
+        let next = if !allowed || !zoom.is_finite() || bucket < 0.0 {
+            None
+        } else if moved > 0.0 && fract >= LABEL_WARM_FROM_FRACT && bucket < 254.0 {
+            Some(bucket as u8 + 1)
+        } else if moved < 0.0 && fract <= 1.0 - LABEL_WARM_FROM_FRACT && (1.0..=255.0).contains(&bucket) {
+            Some(bucket as u8 - 1)
+        } else {
+            self.held(zoom, now)
+        };
+        if next.is_some() && (!self.active || next != self.target) {
+            self.done.clear();
+            self.cursor = None;
+            self.target = next;
+        }
+        next
+    }
+
+    /// The running warm's target for a frame at `zoom` that gives no new
+    /// one: kept while the zoom has been still for at most
+    /// [`LABEL_WARM_GRACE`] and the camera is still in the bucket next to
+    /// the target, on the warm's side of the half. Past the crossing (the
+    /// bucket changed), `None`.
+    fn held(&self, zoom: f64, now: crate::timing::Instant) -> Option<u8> {
+        let target = self.target.filter(|_| self.grace_left(now).is_some())?;
+        let bucket = zoom.floor();
+        let fract = zoom - bucket;
+        let up = f64::from(target) == bucket + 1.0 && fract >= LABEL_WARM_FROM_FRACT;
+        let down = f64::from(target) == bucket - 1.0 && fract <= 1.0 - LABEL_WARM_FROM_FRACT;
+        (up || down).then_some(target)
+    }
+
+    /// How much of the grace a running warm has left at `now`: `None` when
+    /// no warm runs or the grace is over (the next frame's [`Self::target`]
+    /// ends it). A shell that draws on demand asks for a frame this far on,
+    /// so a zoom that stops does not leave the warm holding its labels and
+    /// plans until some later redraw.
+    pub(crate) fn grace_left(&self, now: crate::timing::Instant) -> Option<std::time::Duration> {
+        let moved = self.last_moved.filter(|_| self.active)?;
+        LABEL_WARM_GRACE.checked_sub(now.duration_since(moved))
+    }
+
+    /// Whether a warm is running (the last [`Self::run`] had a target).
+    /// The shells drop the symbol plans they baked ahead once it is not.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Ends a running warm: the trim drops what it shaped once no frame
+    /// draws it. [`Self::run`] with no target does this; a shell that
+    /// knows the frame has no target can call it before the frame's trim,
+    /// so the frame that ends the warm trims its labels too.
+    pub(crate) fn end(&mut self, shape_cache: &mut LabelShapeCache) {
+        self.active = false;
+        shape_cache.keep_since = None;
+        shape_cache.warm_trimmed = false;
+    }
+
+    /// Whether `tile` is already warm for this target.
+    pub(crate) fn is_done(&self, tile: &TileId) -> bool {
+        self.done.contains(tile)
+    }
+
+    /// Warms `plans` (the target bucket's) for a camera at the target zoom,
+    /// for at most `budget`; with `target` `None`, ends a warm. Returns the
+    /// labels shaped this frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run<'a>(
+        &mut self,
+        target: Option<u8>,
+        camera: &Camera,
+        size_scale: f32,
+        plans: impl Iterator<Item = (TileId, &'a style::SymbolPlan)>,
+        font_system: &mut glyphon::FontSystem,
+        shape_cache: &mut LabelShapeCache,
+        budget: std::time::Duration,
+    ) -> usize {
+        let Some(_) = target else {
+            self.end(shape_cache);
+            return 0;
+        };
+        if !self.active {
+            self.active = true;
+            shape_cache.keep_since = Some(shape_cache.frame);
+        }
+        // Past the hard cap the trim dropped labels of tiles walked already:
+        // walk them again (a hit costs a lookup).
+        if std::mem::take(&mut shape_cache.warm_trimmed) {
+            self.done.clear();
+            self.cursor = None;
+        }
+        let started = crate::timing::Instant::now();
+        let cap = label_warm_shape_cap(budget);
+        let mut shaped = 0;
+        // The label pass's own cull, for the camera at the target zoom. A
+        // tile is walked once a target, so a zoom about a cursor (the
+        // centre moves) can leave a label at the edge cold: it shapes on the
+        // crossing frame, as all of them did before.
+        let (margin_x, margin_y) = (SYMBOL_CULL_MARGIN_PX, SYMBOL_CULL_MARGIN_PX);
+        for (tile, plan) in plans {
+            if self.done.contains(&tile) {
+                continue;
+            }
+            let start = match self.cursor {
+                Some((at, index)) if at == tile => index,
+                _ => 0,
+            };
+            let anchors = AnchorProjection::new(camera, tile, &crate::render::globe::GlobeAnchors::FLAT);
+            for (index, feature) in plan.features.iter().enumerate().skip(start) {
+                let Some(text) = &feature.text else { continue };
+                let Some((x, y)) = anchors.screen(camera, feature.anchor) else { continue };
+                if x < -margin_x || y < -margin_y || x > camera.viewport_width_px + margin_x || y > camera.viewport_height_px + margin_y {
+                    continue;
+                }
+                // The key `basemap_candidate` builds: see its label half.
+                let physical_text_size = label_physical_text_size(feature.text_size, size_scale, anchors.perspective_ratio(camera, feature.anchor));
+                let wrap_width = feature.text_max_width_em.map(|ems| ems * physical_text_size);
+                let face = shape_cache.face_for_layer(font_system, feature.layer_index, &feature.text_font);
+                if shape_cache.warm(
+                    font_system,
+                    text,
+                    physical_text_size,
+                    wrap_width,
+                    crate::overlay::paint::TextJustify::Center,
+                    &face,
+                ) {
+                    shaped += 1;
+                    if shaped >= cap || started.elapsed() >= budget {
+                        self.cursor = Some((tile, index + 1));
+                        self.shaped += shaped;
+                        return shaped;
+                    }
+                }
+            }
+            self.done.insert(tile);
+        }
+        self.shaped += shaped;
+        shaped
+    }
+}
 
 /// The cache key: the label's text, its physical text size, and the wrap
 /// width it was shaped against -- the two `f32`s as raw bits, since `f32` is
@@ -2129,7 +2626,167 @@ pub(crate) const EXPENSIVE_SHAPES_KEPT: usize = 256;
 /// [`LabelShapeCache::get_or_shape`]), which shapes exactly as before.
 /// The style is normalised by `TextStyle::for_text` first, so an Arabic
 /// run's tracked and untracked keys are one.
-pub(crate) type LabelKey = (String, u32, Option<u32>, crate::overlay::paint::TextJustify, crate::font_fallback::ResolvedFace, crate::font_fallback::TextStyle);
+///
+/// The text is an `Arc<str>` that the cache entry shares
+/// ([`LabelShapeCache::measure`]), so the symbol pass gives each label its
+/// key on every frame without copying the string. It hashes and compares
+/// as the `str` it holds.
+pub(crate) type LabelKey = (std::sync::Arc<str>, u32, Option<u32>, crate::overlay::paint::TextJustify, crate::font_fallback::ResolvedFace, crate::font_fallback::TextStyle);
+
+/// A [`LabelKey`] of borrowed parts: what a cache hit looks up by, so a hit
+/// allocates no `String` and clones no face.
+type LabelKeyParts<'a> = (
+    &'a str,
+    u32,
+    Option<u32>,
+    crate::overlay::paint::TextJustify,
+    &'a crate::font_fallback::ResolvedFace,
+    crate::font_fallback::TextStyle,
+);
+
+/// A key [`LabelShapeCache::entries`] can be searched by: the owned
+/// [`LabelKey`] and the borrowed [`LabelKeyParts`]. Both hash and compare
+/// by their parts, and a `&str` and a `&ResolvedFace` hash as the `String`
+/// and the `ResolvedFace` do, so the two forms of one key are one entry
+/// (the contract `Borrow` asks for).
+pub(crate) trait LabelKeyView {
+    fn parts(&self) -> LabelKeyParts<'_>;
+}
+
+impl LabelKeyView for LabelKey {
+    fn parts(&self) -> LabelKeyParts<'_> {
+        (&self.0, self.1, self.2, self.3, &self.4, self.5)
+    }
+}
+
+impl LabelKeyView for LabelKeyParts<'_> {
+    fn parts(&self) -> LabelKeyParts<'_> {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn LabelKeyView + 'a> for LabelKey {
+    fn borrow(&self) -> &(dyn LabelKeyView + 'a) {
+        self
+    }
+}
+
+impl std::hash::Hash for dyn LabelKeyView + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn LabelKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn LabelKeyView + '_ {}
+
+/// The hasher of [`LabelShapeCache`]'s maps: the add-multiply hash of
+/// `rustc-hash` 2 (FxHash), with no random seed.
+///
+/// Every label hashes its key on every frame, and std's SipHash spent more
+/// time on that than anything else in the hit path. The keys are label
+/// texts from the style's own tiles, not input chosen to collide, and a
+/// collision costs time, never a wrong entry: lookups still compare keys.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LabelHasher(u64);
+
+impl LabelHasher {
+    const K: u64 = 0xf135_7aea_2e62_a9c5;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = self.0.wrapping_add(word).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for LabelHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.add(bytes.len() as u64);
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.add(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(last));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The multiplies leave their best bits at the top, and the low
+        // bits of the product depend on the low bits of the words alone.
+        // The table takes both ends (on wasm32, a `usize` of low bits and
+        // the 7 bits above them), so the state is mixed through once more:
+        // MurmurHash3's 64-bit finaliser.
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+}
+
+/// [`LabelHasher`] as a map's `S`.
+pub(crate) type LabelHashing = std::hash::BuildHasherDefault<LabelHasher>;
+
+/// How many distinct keys the frame in progress has drawn: the entries whose
+/// [`ShapedLabel::last_used`] is the current frame.
+///
+/// A count and not a set of keys, because the set cost a key clone and a
+/// hash for every label on every frame. Which keys were drawn is read off
+/// the entries themselves.
+#[derive(Debug, Default)]
+pub(crate) struct UsedThisFrame(usize);
+
+impl UsedThisFrame {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
 
 /// The three numbers `ShapedLabel` carries, read off an already-shaped
 /// buffer: the widest line's width, the whole block's height, and the first
@@ -2193,6 +2850,12 @@ pub(crate) fn shaped_glyph_keys(buffer: &glyphon::Buffer) -> Vec<glyphon::cosmic
     keys
 }
 
+/// The style layer indices [`LabelShapeCache::face_for_layer`] remembers a
+/// face for. A style has far fewer layers; an index at or above this (the
+/// overlay sentinel among them) resolves through
+/// [`LabelShapeCache::face_for`] each time, which is memoised by stack.
+pub(crate) const FACE_MEMO_MAX_LAYERS: usize = 4096;
+
 /// Shaped `glyphon::Buffer`s, reused across frames.
 ///
 /// Shaping is by far the most expensive thing the symbol overlay pass does,
@@ -2215,9 +2878,10 @@ pub(crate) fn shaped_glyph_keys(buffer: &glyphon::Buffer) -> Vec<glyphon::cosmic
 /// shaped buffer. `wrap_width` earns its place in the key for the reason
 /// spelled out on `LabelKey`.
 pub(crate) struct LabelShapeCache {
-    pub(crate) entries: HashMap<LabelKey, ShapedLabel>,
-    /// Keys touched by the frame in progress -- what `end_frame` retains by.
-    pub(crate) used_this_frame: HashSet<LabelKey>,
+    pub(crate) entries: HashMap<LabelKey, ShapedLabel, LabelHashing>,
+    /// How many keys the frame in progress touched. `end_frame` retains the
+    /// entries whose `last_used` is this frame.
+    pub(crate) used_this_frame: UsedThisFrame,
     /// Every family name the font database indexes, ASCII-lowercased --
     /// `font_fallback::resolve_font_stack`'s "is this installed?" predicate.
     ///
@@ -2232,13 +2896,20 @@ pub(crate) struct LabelShapeCache {
     /// stack and the installed-set lookups happen once per LAYER rather than
     /// once per label per frame. Keyed by the `Arc`'s contents, not its
     /// address: two layers that declare the same stack share one entry.
-    pub(crate) resolved_faces: HashMap<crate::font_fallback::FontStack, crate::font_fallback::ResolvedFace>,
+    pub(crate) resolved_faces: HashMap<crate::font_fallback::FontStack, crate::font_fallback::ResolvedFace, LabelHashing>,
+    /// [`Self::face_for_layer`]'s answers, by style layer index: the stack
+    /// it was asked for and the face it resolved to. Every feature of a
+    /// layer carries the layer's own `Arc` for its stack, so a label is
+    /// answered by an index and a pointer compare instead of hashing every
+    /// family name of the stack. Features of different layers interleave in
+    /// a tile's plan, which is why this is per layer and not one entry.
+    faces_by_layer: Vec<Option<(crate::font_fallback::FontStack, crate::font_fallback::ResolvedFace)>>,
     /// How many real shaping operations have happened over this cache's
     /// lifetime. Exists so tests can assert that a repeated label shapes
     /// exactly once, and so the browser build can hold its own number
     /// against the native one; the paint path never reads it.
     pub(crate) shape_count: usize,
-    /// Wall time, in milliseconds, spent inside the `or_insert_with` MISS
+    /// Wall time, in milliseconds, spent inside the MISS
     /// branch of `get_or_shape` -- i.e. real glyphon shaping, excluding the
     /// hit path.
     ///
@@ -2268,6 +2939,49 @@ pub(crate) struct LabelShapeCache {
     /// [`EVICTED_KEYS_KEPT`], so a long session undercounts rather than
     /// grows.
     evicted: HashSet<u64>,
+    /// The one-pass halo's dilated glyphs ([`HaloGlyphs`]), read only when
+    /// [`one_pass_halo`] is on. Behind a lock so the draw path can fill it
+    /// through the same shared borrow it builds its text areas from.
+    pub(crate) halo: std::sync::Mutex<HaloGlyphs>,
+    /// While a zoom gesture warms the next bucket's labels
+    /// ([`LabelWarm`]): the frame the warm began. `end_frame` keeps every
+    /// entry drawn or warmed since then, not only this frame's, so the
+    /// shapes made ahead are still here at the crossing (while the cache
+    /// holds at most [`LABEL_WARM_KEEP_MAX`] entries). `None`: the plain
+    /// trim.
+    pub(crate) keep_since: Option<u64>,
+    /// A trim past [`LABEL_WARM_KEEP_HARD_MAX`] dropped labels the running
+    /// warm shaped: [`LabelWarm::run`] walks its tiles again.
+    warm_trimmed: bool,
+}
+
+impl LabelShapeCache {
+    /// The one-pass halo cache as JSON: live glyphs, bytes, budget, and the
+    /// lookups that hit and that rastered (`map_labels_json`'s `"halo"`).
+    /// Only the web shell reads it.
+    #[allow(dead_code)]
+    pub(crate) fn halo_stats_json(&self) -> String {
+        let halo = self.halo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        format!(
+            "{{\"glyphs\":{},\"bytes\":{},\"budget\":{},\"hits\":{},\"misses\":{}}}",
+            halo.len(),
+            halo.bytes(),
+            halo.budget,
+            halo.hits,
+            halo.misses
+        )
+    }
+}
+
+/// What [`LabelShapeCache::measure`] reads off a cached label.
+struct LabelMeasure {
+    width: f32,
+    height: f32,
+    line_glyphs: std::sync::Arc<[LineGlyph]>,
+    /// The key's text, shared with the cache entry.
+    text: std::sync::Arc<str>,
+    /// The key's style.
+    style: crate::font_fallback::TextStyle,
 }
 
 /// How many trimmed keys [`LabelShapeCache`] remembers for its re-shape
@@ -2299,17 +3013,67 @@ impl LabelShapeCache {
     /// `font_fallback::DEFAULT_LABEL_FAMILY`. See [`Self::default_family`].
     pub(crate) fn with_default_family(default_family: &str) -> Self {
         Self {
-            entries: HashMap::new(),
-            used_this_frame: HashSet::new(),
+            entries: HashMap::default(),
+            used_this_frame: UsedThisFrame::default(),
             installed_families: None,
-            resolved_faces: HashMap::new(),
+            resolved_faces: HashMap::default(),
+            faces_by_layer: Vec::new(),
             shape_count: 0,
             shape_ms: 0.0,
             default_family: default_family.into(),
             frame: 0,
             reshape_count: 0,
             evicted: HashSet::new(),
+            halo: std::sync::Mutex::new(HaloGlyphs::default()),
+            keep_since: None,
+            warm_trimmed: false,
         }
+    }
+
+    /// The oldest `last_used` the trim keeps: this frame, or the start of a
+    /// warm ([`Self::keep_since`]) while the cache is under
+    /// [`LABEL_WARM_KEEP_MAX`]. Without a warm, `last_used >= keep_from`
+    /// is exactly `last_used == frame`, the trim as it always was.
+    fn keep_from(&self) -> u64 {
+        self.keep_since.filter(|_| self.entries.len() <= LABEL_WARM_KEEP_MAX).map_or(self.frame, |since| since.min(self.frame))
+    }
+
+    /// Whether the trim keeps `label` although no frame since
+    /// [`Self::keep_from`] drew it: the running warm shaped it (dense
+    /// pitched views pass [`LABEL_WARM_KEEP_MAX`] with labels earlier frames
+    /// drew; those go first), up to [`LABEL_WARM_KEEP_HARD_MAX`] entries.
+    fn keeps_warmed(&self) -> Option<u64> {
+        self.keep_since.filter(|_| self.entries.len() <= LABEL_WARM_KEEP_HARD_MAX)
+    }
+
+    /// Shapes the label a coming zoom bucket will ask for, ahead of the
+    /// crossing ([`LabelWarm`]): the key [`Self::measure`] builds for the
+    /// same arguments, so the crossing frame finds it. `true` when it
+    /// shaped; a hit only marks the entry warm (its `last_used`), without
+    /// counting it as drawn by this frame.
+    pub(crate) fn warm(
+        &mut self,
+        font_system: &mut glyphon::FontSystem,
+        text: &str,
+        physical_text_size: f32,
+        wrap_width: Option<f32>,
+        justify: crate::overlay::paint::TextJustify,
+        face: &crate::font_fallback::ResolvedFace,
+    ) -> bool {
+        let style = crate::font_fallback::TextStyle::default().for_text(text);
+        let parts: LabelKeyParts<'_> =
+            (text, physical_text_size.to_bits(), wrap_width.map(f32::to_bits), justify, face, style);
+        let frame = self.frame;
+        if let Some(entry) = self.entries.get_mut(&parts as &dyn LabelKeyView) {
+            entry.last_used = entry.last_used.max(frame);
+            entry.warmed_at = Some(frame);
+            return false;
+        }
+        self.shape_into(font_system, parts);
+        if let Some(entry) = self.entries.get_mut(&parts as &dyn LabelKeyView) {
+            entry.warmed_at = Some(frame);
+        }
+        true
     }
 
     pub(crate) fn key(
@@ -2332,7 +3096,7 @@ impl LabelShapeCache {
         face: &crate::font_fallback::ResolvedFace,
         style: crate::font_fallback::TextStyle,
     ) -> LabelKey {
-        (text.to_string(), physical_text_size.to_bits(), wrap_width.map(f32::to_bits), justify, face.clone(), style.for_text(text))
+        (text.into(), physical_text_size.to_bits(), wrap_width.map(f32::to_bits), justify, face.clone(), style.for_text(text))
     }
 
     /// The face a layer's `layout.text-font` resolves to on THIS machine.
@@ -2357,6 +3121,39 @@ impl LabelShapeCache {
             &self.default_family,
         );
         self.resolved_faces.insert(stack.clone(), face.clone());
+        face
+    }
+
+    /// [`Self::face_for`] for a feature of style layer `layer_index`: the
+    /// same face, remembered per layer (see [`Self::faces_by_layer`]). A
+    /// stack that is not the `Arc` remembered for the layer (a new style)
+    /// is resolved through `face_for` and replaces it.
+    ///
+    /// Only indices below [`FACE_MEMO_MAX_LAYERS`] are remembered here. A
+    /// larger one (the overlay sentinel
+    /// [`crate::render::label_plan::OVERLAY_LAYER_INDEX`], `usize::MAX`, as
+    /// the iOS host's point-layer labels carry) is answered by `face_for`
+    /// alone: growing the vector to it would overflow or allocate without
+    /// bound.
+    pub(crate) fn face_for_layer(
+        &mut self,
+        font_system: &glyphon::FontSystem,
+        layer_index: usize,
+        stack: &crate::font_fallback::FontStack,
+    ) -> crate::font_fallback::ResolvedFace {
+        if layer_index >= FACE_MEMO_MAX_LAYERS {
+            return self.face_for(font_system, stack);
+        }
+        if let Some(Some((known, face))) = self.faces_by_layer.get(layer_index) {
+            if std::sync::Arc::ptr_eq(known, stack) {
+                return face.clone();
+            }
+        }
+        let face = self.face_for(font_system, stack);
+        if self.faces_by_layer.len() <= layer_index {
+            self.faces_by_layer.resize(layer_index + 1, None);
+        }
+        self.faces_by_layer[layer_index] = Some((stack.clone(), face.clone()));
         face
     }
 
@@ -2436,25 +3233,70 @@ impl LabelShapeCache {
         face: &crate::font_fallback::ResolvedFace,
         style: crate::font_fallback::TextStyle,
     ) -> &ShapedLabel {
-        let key = Self::key_styled(text, physical_text_size, wrap_width, justify, face, style);
-        let style = key.5;
-        self.used_this_frame.insert(key.clone());
-        // Split borrow: `entry`'s closure needs `shape_count` mutably while
-        // `entries` is already mutably borrowed, which `&mut self` alone
-        // would not allow.
-        let Self { entries, shape_count, shape_ms, frame, reshape_count, evicted, .. } = self;
-        let vacant = match entries.entry(key) {
-            std::collections::hash_map::Entry::Occupied(hit) => {
-                let entry = hit.into_mut();
-                entry.last_used = *frame;
-                return entry;
-            }
-            std::collections::hash_map::Entry::Vacant(vacant) => vacant,
+        let style = style.for_text(text);
+        let parts: LabelKeyParts<'_> =
+            (text, physical_text_size.to_bits(), wrap_width.map(f32::to_bits), justify, face, style);
+        if self.mark_used(&parts).is_none() {
+            self.shape_into(font_system, parts);
+        }
+        self.entries.get(&parts as &dyn LabelKeyView).expect("the entry was found or shaped above")
+    }
+
+    /// The hit path of [`Self::get_or_shape`] for the symbol pass, with ONE
+    /// lookup by borrowed parts: the label's measurements, its
+    /// [`line_glyphs`], and its key's text. A hit allocates nothing; a miss
+    /// shapes as `get_or_shape` does. The key is the one [`Self::key`]
+    /// builds for the same arguments.
+    fn measure(
+        &mut self,
+        font_system: &mut glyphon::FontSystem,
+        text: &str,
+        physical_text_size: f32,
+        wrap_width: Option<f32>,
+        justify: crate::overlay::paint::TextJustify,
+        face: &crate::font_fallback::ResolvedFace,
+    ) -> LabelMeasure {
+        let style = crate::font_fallback::TextStyle::default().for_text(text);
+        let parts: LabelKeyParts<'_> =
+            (text, physical_text_size.to_bits(), wrap_width.map(f32::to_bits), justify, face, style);
+        let shaped = match self.mark_used(&parts) {
+            Some(hit) => hit,
+            None => self.shape_into(font_system, parts),
         };
-        if !evicted.is_empty() && evicted.contains(&label_key_hash(vacant.key())) {
+        LabelMeasure {
+            width: shaped.measured_width,
+            height: shaped.measured_height,
+            line_glyphs: shaped.line_glyphs.clone(),
+            text: shaped.text.clone(),
+            style,
+        }
+    }
+
+    /// The entry for `parts`, marked as drawn by the frame in progress, or
+    /// `None` when it is not cached.
+    fn mark_used(&mut self, parts: &dyn LabelKeyView) -> Option<&ShapedLabel> {
+        let entry = self.entries.get_mut(parts)?;
+        if entry.last_used != self.frame {
+            entry.last_used = self.frame;
+            self.used_this_frame.0 += 1;
+        }
+        Some(entry)
+    }
+
+    /// The miss path of [`Self::get_or_shape_styled`]: shapes `parts`, files
+    /// the result under its owned key and marks it as drawn.
+    fn shape_into(&mut self, font_system: &mut glyphon::FontSystem, parts: LabelKeyParts<'_>) -> &ShapedLabel {
+        let (text, size_bits, wrap_bits, justify, face, style) = parts;
+        let physical_text_size = f32::from_bits(size_bits);
+        let wrap_width = wrap_bits.map(f32::from_bits);
+        let shared_text: std::sync::Arc<str> = text.into();
+        let key: LabelKey = (shared_text.clone(), size_bits, wrap_bits, justify, face.clone(), style);
+        self.used_this_frame.0 += 1;
+        let Self { entries, shape_count, shape_ms, frame, reshape_count, evicted, .. } = self;
+        if !evicted.is_empty() && evicted.contains(&label_key_hash(&key)) {
             *reshape_count += 1;
         }
-        let entry = vacant.insert({
+        let shaped = {
             *shape_count += 1;
             let t_shape = crate::timing::Instant::now();
             let one_line = physical_text_size * LABEL_LINE_HEIGHT_RATIO;
@@ -2504,8 +3346,21 @@ impl LabelShapeCache {
             let cost_ms = t_shape.elapsed().as_secs_f64() * 1000.0;
             *shape_ms += cost_ms;
             let glyph_keys = shaped_glyph_keys(&buffer);
-            ShapedLabel { buffer, measured_width, measured_height, baseline, glyph_keys, cost_ms: cost_ms as f32, last_used: 0 }
-        });
+            let line_glyphs = line_glyphs(&buffer).into();
+            ShapedLabel {
+                buffer: Box::new(buffer),
+                measured_width,
+                measured_height,
+                baseline,
+                glyph_keys,
+                cost_ms: cost_ms as f32,
+                last_used: 0,
+                warmed_at: None,
+                line_glyphs,
+                text: shared_text,
+            }
+        };
+        let entry = entries.entry(key).or_insert(shaped);
         entry.last_used = *frame;
         entry
     }
@@ -2515,12 +3370,7 @@ impl LabelShapeCache {
     /// per story frame and drawn on many, does each frame. `false` when
     /// the entry is gone.
     pub(crate) fn touch(&mut self, key: &LabelKey) -> bool {
-        if self.entries.contains_key(key) {
-            self.used_this_frame.insert(key.clone());
-            true
-        } else {
-            false
-        }
+        self.mark_used(key).is_some()
     }
 
     /// Looks up an already-ensured entry without touching the frame's used
@@ -2546,11 +3396,12 @@ impl LabelShapeCache {
     /// [`Self::end_frame`] with both bounds explicit.
     pub(crate) fn end_frame_with_caps(&mut self, cap: usize, expensive_kept: usize) {
         if self.entries.len() > cap && expensive_kept > 0 {
-            let used = &self.used_this_frame;
+            let keep_from = self.keep_from();
+            let warmed_from = self.keeps_warmed();
             let mut expensive: Vec<(u64, &LabelKey)> = self
                 .entries
                 .iter()
-                .filter(|(key, label)| !used.contains(*key) && label.cost_ms >= EXPENSIVE_SHAPE_MS)
+                .filter(|(_, label)| label.last_used < keep_from && label.cost_ms >= EXPENSIVE_SHAPE_MS)
                 .map(|(key, label)| (label.last_used, key))
                 .collect();
             // The newest `expensive_kept` survive, by key and not by a
@@ -2561,12 +3412,16 @@ impl LabelShapeCache {
             expensive.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
             let kept: HashSet<LabelKey> =
                 expensive.into_iter().take(expensive_kept).map(|(_, key)| key.clone()).collect();
-            let Self { entries, used_this_frame: used, evicted, .. } = self;
+            let warm_since = self.keep_since;
+            let Self { entries, evicted, warm_trimmed, .. } = self;
             forget_if_full(evicted);
-            entries.retain(|key, _| {
-                let keep = used.contains(key) || kept.contains(key);
+            entries.retain(|key, label| {
+                let keep = label.last_used >= keep_from
+                    || kept.contains(key)
+                    || warmed_from.is_some_and(|since| label.warmed_at.is_some_and(|at| at >= since));
                 if !keep {
                     evicted.insert(label_key_hash(key));
+                    *warm_trimmed |= is_warmed_since(label, warm_since);
                 }
                 keep
             });
@@ -2587,12 +3442,17 @@ impl LabelShapeCache {
     /// (every visible label is touched every frame).
     pub(crate) fn end_frame_with_cap(&mut self, cap: usize) {
         if self.entries.len() > cap {
-            let Self { entries, used_this_frame: used, evicted, .. } = self;
+            let keep_from = self.keep_from();
+            let warmed_from = self.keeps_warmed();
+            let warm_since = self.keep_since;
+            let Self { entries, evicted, warm_trimmed, .. } = self;
             forget_if_full(evicted);
-            entries.retain(|key, _| {
-                let keep = used.contains(key);
+            entries.retain(|key, label| {
+                let keep = label.last_used >= keep_from
+                    || warmed_from.is_some_and(|since| label.warmed_at.is_some_and(|at| at >= since));
                 if !keep {
                     evicted.insert(label_key_hash(key));
+                    *warm_trimmed |= is_warmed_since(label, warm_since);
                 }
                 keep
             });
@@ -2602,6 +3462,12 @@ impl LabelShapeCache {
     }
 }
 
+
+/// Whether the running warm (that began at frame `warm_since`) shaped or
+/// asked for `label`.
+fn is_warmed_since(label: &ShapedLabel, warm_since: Option<u64>) -> bool {
+    warm_since.is_some_and(|since| label.warmed_at.is_some_and(|at| at >= since))
+}
 
 /// How many line-placed labels `symbol_line::place_glyphs_along` has
 /// REFUSED over this process's life -- the label did not fit inside its
@@ -2629,6 +3495,28 @@ pub(crate) static LINE_LABELS_REFUSED_TEST_LOCK: std::sync::Mutex<()> = std::syn
 /// [`LINE_LABELS_REFUSED`]'s current value.
 pub fn line_labels_refused() -> u64 {
     LINE_LABELS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`LINE_LABELS_REFUSED`], counted per thread: a test reads the
+    /// refusals of its own thread ([`line_labels_refused_on_this_thread`]),
+    /// so a test elsewhere in the process that places line labels without
+    /// [`LINE_LABELS_REFUSED_TEST_LOCK`] cannot move its delta.
+    static LINE_LABELS_REFUSED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The refusals this thread has counted in [`LINE_LABELS_REFUSED`].
+#[cfg(test)]
+pub(crate) fn line_labels_refused_on_this_thread() -> u64 {
+    LINE_LABELS_REFUSED_HERE.with(std::cell::Cell::get)
+}
+
+/// Counts one refused line label in [`LINE_LABELS_REFUSED`].
+fn count_line_label_refusal() {
+    LINE_LABELS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    LINE_LABELS_REFUSED_HERE.with(|n| n.set(n.get() + 1));
 }
 
 /// One shaped glyph of a line-placed label, as the quad builder needs it.
@@ -3005,7 +3893,7 @@ pub(crate) fn line_glyph_placements(
     }
     let placed = screen_walk_glyphs(ctx, anchors, line, centre_distance, advances_px, alignment);
     if placed.is_none() {
-        LINE_LABELS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        count_line_label_refusal();
     }
     placed.map(|glyphs| glyphs.into_iter().map(Some).collect())
 }
@@ -3094,7 +3982,7 @@ fn tile_walk_glyphs(
         crate::symbol_line::MAX_GLYPH_ANGLE_RAD,
     );
     let Some(mut placements) = placements else {
-        LINE_LABELS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        count_line_label_refusal();
         return None;
     };
     // KEEP UPRIGHT. A road's polyline runs whichever way it was digitised,
@@ -3133,9 +4021,9 @@ fn tile_walk_glyphs(
         // `symbol_line::PartAnchor::centre_distance`), so the reversed
         // line's own measure of it is the complement -- pinned by
         // `a_run_placed_against_the_reversed_line_is_the_same_run_backwards`.
-        let reversed = geo_types::LineString(line.0.iter().rev().copied().collect());
-        let Some(flipped) = crate::symbol_line::place_glyphs_along(
-            &reversed,
+        // Walked from the last vertex rather than copied reversed.
+        let Some(flipped) = crate::symbol_line::place_glyphs_along_reversed(
+            line,
             total - centre_distance,
             &advances,
             crate::symbol_line::MAX_GLYPH_ANGLE_RAD,
@@ -3143,7 +4031,7 @@ fn tile_walk_glyphs(
             // MapLibre's `hideGlyphs`: the run reads backwards and will not
             // fit the other way round either, so nothing is drawn. Counted
             // as a refusal like any other drop -- it IS one.
-            LINE_LABELS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count_line_label_refusal();
             return None;
         };
         placements = flipped;
@@ -3172,7 +4060,7 @@ fn tile_walk_glyphs(
     // Counted as a refusal, like the others, so `line_labels_refused` still
     // adds up over a frame.
     if placements.iter().any(|placement| anchors.occluded_at(placement.at.0, placement.at.1)) {
-        LINE_LABELS_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        count_line_label_refusal();
         return None;
     }
     Some(
@@ -3650,7 +4538,8 @@ pub(crate) fn basemap_candidate(
     // sizes a symbol about its anchor, it does not move the anchor. The
     // size is `ctx.size_scale`, the scale factor but under a live story
     // frame (`SymbolFrame::size_scale`).
-    let symbol_scale = ctx.size_scale * anchors.perspective_ratio(ctx.camera, feature.anchor);
+    let perspective_ratio = anchors.perspective_ratio(ctx.camera, feature.anchor);
+    let symbol_scale = label_symbol_scale(ctx.size_scale, perspective_ratio);
 
     // The icon quad and its collision box, or `(None, None)`.
     let mut icon_draw: Option<IconInstance> = None;
@@ -3837,7 +4726,7 @@ pub(crate) fn basemap_candidate(
         // could show it.
         let text_alignment = text_rotation_alignment(ctx, feature.layer_index);
         let follows_line = matches!(text_alignment, crate::style::RotationAlignment::Map);
-        let physical_text_size = feature.text_size * symbol_scale;
+        let physical_text_size = label_physical_text_size(feature.text_size, ctx.size_scale, perspective_ratio);
         // `layout.text-max-width`, out of ems and into the
         // physical pixels shaping works in: the property is a
         // multiple of the FONT SIZE, so the same `9` is 90px on
@@ -3856,15 +4745,15 @@ pub(crate) fn basemap_candidate(
         // resolved against what this machine has installed.
         // Memoised per stack, so this is a hash lookup for every
         // label after the first of its layer.
-        let t_face = crate::timing::Instant::now();
-        let face = shape_cache.face_for(font_system, &feature.text_font);
+        let t_face = collect_timing::Stamp::now();
+        let face = shape_cache.face_for_layer(font_system, feature.layer_index, &feature.text_font);
         collect_timing::add(&collect_timing::FACE_NS, t_face);
-        let t_shape = crate::timing::Instant::now();
-        let shaped_before = shape_cache.shape_count;
-        let (measured_width, measured_height, line_glyph_run) = {
+        let t_shape = collect_timing::Stamp::now();
+        let (shaped_before, shape_ms_before) = (shape_cache.shape_count, shape_cache.shape_ms);
+        let (measured_width, measured_height, line_glyph_run, key_text, key_style) = {
             // Basemap symbol layers have no `text-justify` hook
             // yet -- see `get_or_shape`'s own doc comment.
-            let shaped = shape_cache.get_or_shape(
+            let measured = shape_cache.measure(
                 font_system,
                 text,
                 physical_text_size,
@@ -3872,29 +4761,28 @@ pub(crate) fn basemap_candidate(
                 crate::overlay::paint::TextJustify::Center,
                 &face,
             );
-            // The per-glyph half of the same shaping, collected ONLY for a
-            // label that will actually be laid along its road -- `run.glyphs`
-            // is data nothing else in this crate reads, and copying it for
-            // every point label would be a `Vec` per POI per frame for
-            // nothing. Copied out (rather than the buffer borrowed onwards)
-            // because rastering into the glyph atlas needs `&mut
-            // FontSystem`, which cannot be taken while `shape_cache`'s
-            // returned reference is alive.
+            // The per-glyph half of the same shaping, kept ONLY for a label
+            // that will actually be laid along its road. The cache read the
+            // glyphs off the buffer once, when it shaped it
+            // (`ShapedLabel::line_glyphs`); this is a shared handle to
+            // them, so rastering into the glyph atlas below can take `&mut
+            // FontSystem` with no reference into `shape_cache` alive.
             //
             // `Some` here IS the gate further down: the two conditions are
             // written once, and a `None` run falls through to the
             // single-block path. See that match.
-            let line_glyph_run = if feature.line.is_some() && follows_line {
-                Some(line_glyphs(&shaped.buffer))
-            } else {
-                None
-            };
-            (shaped.measured_width, shaped.measured_height, line_glyph_run)
+            let run = (feature.line.is_some() && follows_line).then_some(measured.line_glyphs);
+            (measured.width, measured.height, run, measured.text, measured.style)
         };
         collect_timing::add(&collect_timing::SHAPE_NS, t_shape);
+        // A miss is charged what the cache itself timed for the shaping
+        // (`shape_ms`), so a hit -- every label but a new one -- reads no
+        // clock at all. See `collect_timing` for what a clock read costs in
+        // the browser.
         if shape_cache.shape_count != shaped_before {
             if let Some(sink) = glyphs.as_deref_mut() {
-                sink.atlas.charge(t_shape.elapsed());
+                let spent_ms = (shape_cache.shape_ms - shape_ms_before).max(0.0);
+                sink.atlas.charge(std::time::Duration::from_secs_f64(spent_ms / 1000.0));
             }
         }
         let (left, top) = text_area_origin(
@@ -3944,7 +4832,7 @@ pub(crate) fn basemap_candidate(
             //   spelling it down the road.
             match (&feature.line, line_glyph_run) {
                 (Some(line), Some(run)) => {
-                    let t_line = crate::timing::Instant::now();
+                    let t_line = collect_timing::Stamp::now();
                     let placed = line_glyph_quads(
                         ctx,
                         anchors,
@@ -3962,7 +4850,7 @@ pub(crate) fn basemap_candidate(
                     collect_timing::add(&collect_timing::LINE_NS, t_line);
                     if let Some(placed) = placed {
                         glyph_run_box = placed.bounds;
-                        glyph_draw = Some(GlyphRunDraw { text: text.clone(), quads: placed.quads });
+                        glyph_draw = Some(GlyphRunDraw { text: key_text, quads: placed.quads });
                     } else {
                         line_label_refused = true;
                     }
@@ -3991,13 +4879,16 @@ pub(crate) fn basemap_candidate(
                         }
                         None => shade.label_colors(text_color, text_halo_color, feature.text_opacity),
                     };
+                    // `LabelShapeCache::key` for this label, built from the
+                    // entry's own text: no copy of the string per frame.
                     text_draw = Some((
-                        LabelShapeCache::key(
-                            text,
-                            physical_text_size,
-                            wrap_width,
+                        (
+                            key_text,
+                            physical_text_size.to_bits(),
+                            wrap_width.map(f32::to_bits),
                             crate::overlay::paint::TextJustify::Center,
-                            &face,
+                            face,
+                            key_style,
                         ),
                         left,
                         top,
@@ -4123,6 +5014,7 @@ pub(crate) fn basemap_candidate(
                 text_box: None,
                 text_clip: None,
                 // Compiled style layers carry no such property.
+                fade_tag: None,
                 text_clip_behind_icons: true,
             }),
             None => SymbolOutcome::Skipped,
@@ -4142,6 +5034,7 @@ pub(crate) fn basemap_candidate(
         // this crate compiles uses it.
         icons: icon_draw.into_iter().collect(),
         // Compiled style layers carry no such property.
+        fade_tag: None,
         text_clip_behind_icons: true,
         placement: PlacementCandidate {
             // The style-layer index UNSHIFTED. The overlay sits
@@ -4381,6 +5274,784 @@ pub(crate) fn text_areas<'a>(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// One-pass halo (engine-perf issue 06): the default since 2026-11-19 (owner
+// decision). The offset copies stay reachable for one release as a
+// deprecated opt-out (`?halo=copies`, `GPUI_MAP_HALO=copies`); with it,
+// nothing below runs and `prepare_label_text` makes exactly the
+// `text_areas` + `prepare` calls the shells made before.
+// ---------------------------------------------------------------------------
+
+
+/// The switch: 0 = not read yet, 1 = off, 2 = on.
+static ONE_PASS_HALO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Turns the one-pass halo on or off for every label drawn after this call
+/// (off: the web page's deprecated `?halo=copies`).
+pub fn set_one_pass_halo(on: bool) {
+    ONE_PASS_HALO.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether labels draw their halo as one dilated glyph per glyph
+/// ([`HaloGlyphs`]) instead of 4 to 32 offset copies of the text
+/// ([`halo_offsets`]). On unless [`set_one_pass_halo`] turned it off or, on
+/// a native build, the process started with `GPUI_MAP_HALO=copies` (the
+/// deprecated opt-out, kept for one release).
+pub fn one_pass_halo() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match ONE_PASS_HALO.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !halo_env_asks_for_copies(std::env::var("GPUI_MAP_HALO").ok().as_deref());
+            // A racing `set_one_pass_halo` wins over the environment.
+            let _ = ONE_PASS_HALO.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed);
+            ONE_PASS_HALO.load(Relaxed) == 2
+        }
+    }
+}
+
+/// Whether a `GPUI_MAP_HALO` value asks for the deprecated offset copies.
+/// Any other value, or none, keeps the one-pass halo.
+fn halo_env_asks_for_copies(value: Option<&str>) -> bool {
+    value == Some("copies")
+}
+
+/// Where one dilated halo glyph sits against its fill glyph, and its id.
+#[derive(Clone, Copy, Debug)]
+struct HaloPlacement {
+    id: glyphon::CustomGlyphId,
+    /// From the fill glyph's physical origin to the halo bitmap's top-left.
+    x_off: i32,
+    y_off: i32,
+    width: u16,
+    height: u16,
+}
+
+/// The halo of a glyph (its cache key, subpixel bin included) at one
+/// quantised halo width and blur.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct HaloGlyphKey {
+    glyph: glyphon::cosmic_text::CacheKey,
+    width_q: u16,
+    blur_q: u16,
+}
+
+/// Halo width and blur are quantised to an eighth of a physical pixel, so a
+/// zoom-interpolated `text-halo-width` does not rasterise a new halo each
+/// frame.
+const HALO_QUANTUM: f32 = 8.0;
+
+/// The one-pass halo's glyphs: for each (glyph, size, subpixel bin, halo
+/// width, halo blur) the glyph's coverage mask dilated by the halo width
+/// (with the blur's fade), rasterised once on the CPU and handed to glyphon
+/// as a custom glyph. A label then draws as ONE text area: its halo glyphs
+/// (glyphon draws a text area's custom glyphs first) under its own glyphs.
+///
+/// # The bitmaps are bounded
+///
+/// The dilated bitmaps are kept, because glyphon asks for one again after
+/// its own atlas evicted it, and the callback that answers cannot rasterise
+/// (glyphon holds the `FontSystem` then). Past [`HALO_BITMAP_BUDGET_BYTES`]
+/// at the end of a frame, the least recently drawn are dropped, never one
+/// the frame draws. A dropped glyph that comes back is rasterised again.
+///
+/// # The ids are reused
+///
+/// glyphon's custom glyph id is a `u16` and glyphon keys its atlas by it
+/// (with the bitmap's size and bin). glyphon cannot evict one key, so an id
+/// whose glyph was dropped is RETIRED, not free: glyphon may still hold its
+/// old bitmap. When all 65,536 ids are taken, the glyphs the frame does not
+/// draw are dropped, every retired id becomes free, and
+/// [`HaloGlyphs::take_atlas_reset`] tells the caller to give glyphon a new,
+/// empty atlas before this frame's `prepare`. A frame would have to draw
+/// more than 65,536 distinct halo glyphs to go without one.
+pub(crate) struct HaloGlyphs {
+    /// Every live halo glyph, by its key WITH the subpixel bin.
+    entries: HashMap<HaloGlyphKey, HaloEntry, LabelHashing>,
+    /// The id of each halo glyph WITHOUT its subpixel bin (the bin comes
+    /// back in glyphon's request, so the id space goes 4x further), and how
+    /// many live entries use it.
+    ids: HashMap<HaloGlyphKey, (glyphon::CustomGlyphId, u32), LabelHashing>,
+    /// Id -> the unbinned key that owns it.
+    owners: Vec<Option<HaloGlyphKey>>,
+    /// Ids whose glyphs were dropped since glyphon's atlas was last new.
+    retired: Vec<glyphon::CustomGlyphId>,
+    /// Ids safe to give out: retired before the last atlas reset.
+    free: Vec<glyphon::CustomGlyphId>,
+    /// 65,536; smaller only in tests.
+    id_limit: usize,
+    /// Bitmap bytes plus [`HALO_ENTRY_OVERHEAD`] for each entry.
+    bytes: usize,
+    budget: usize,
+    frame: u64,
+    reset_atlas: bool,
+    /// Labels of the last frame whose halo waited for the raster allowance
+    /// ([`Self::frame`]): drawn with a cached halo of a nearby width, or
+    /// none. The shell draws another frame while this is not zero.
+    deferred: usize,
+    /// Entries that found no id ([`HaloEntry::starved`]).
+    starved: usize,
+    /// Halo glyph lookups that found a live entry, and those that rastered.
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+}
+
+/// A live halo glyph: where it sits, its dilated mask, and the frame that
+/// last drew it.
+struct HaloEntry {
+    placement: Option<HaloPlacement>,
+    bitmap: Vec<u8>,
+    last_used: u64,
+    /// Rastered, but every id was taken by a glyph this frame draws (a
+    /// frame of more than 65,536 halo glyphs): drawn without a halo, as a
+    /// cached entry, so the next frames do not raster it again (and ask
+    /// for yet another frame) while the ids stay taken. Dropped at the
+    /// start of a frame once an id is free.
+    starved: bool,
+}
+
+/// The halo bitmap cache's byte budget. Measured on the web Tokyo pan
+/// (60 s) plus a zoom sweep 12 -> 17 (2026-11-19, engine-perf issue 06):
+/// see the measurement file for the size it settled at and the hit rate.
+pub(crate) const HALO_BITMAP_BUDGET_BYTES: usize = 4 << 20;
+
+/// What an entry costs beyond its bitmap (the key, the placement, the
+/// table's slot), so empty glyphs (spaces) are bounded too.
+const HALO_ENTRY_OVERHEAD: usize = 96;
+
+/// The custom glyph id space: glyphon's `CustomGlyphId` is a `u16`.
+const HALO_ID_LIMIT: usize = glyphon::CustomGlyphId::MAX as usize + 1;
+
+impl Default for HaloGlyphs {
+    fn default() -> Self {
+        Self::with_limits(HALO_ID_LIMIT, HALO_BITMAP_BUDGET_BYTES)
+    }
+}
+
+/// One frame's halo glyphs, and which of them belong to each label.
+#[derive(Default)]
+pub(crate) struct HaloFrame {
+    glyphs: Vec<glyphon::CustomGlyph>,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+/// The most a one-pass halo reaches, in physical pixels, whatever the text
+/// size: the dilation kernel is `(2 * reach + 1)^2` a covered pixel, so a
+/// large label's quarter-size cap alone would still be seconds of CPU.
+pub(crate) const HALO_MAX_REACH_PX: f32 = 32.0;
+
+/// New halo glyph rasters (swash raster plus dilation, about 10-20 us
+/// each) one live frame may make: the same allowance as
+/// [`crate::render::text_glyph_budget::NEW_GLYPHS_PER_FRAME`] gives the
+/// fill glyphs. See [`HaloGlyphs::frame`].
+pub(crate) const HALO_RASTERS_PER_FRAME: usize = crate::render::text_glyph_budget::NEW_GLYPHS_PER_FRAME;
+
+/// The halo width and blur a one-pass halo draws for `text_size` (all in
+/// physical pixels), or `None` when the label has no halo. MapLibre's
+/// `text-halo-width` is at most a quarter of the font size (its SDF holds
+/// no more), and so is the blur's reach here; both also stop at
+/// [`HALO_MAX_REACH_PX`].
+pub(crate) fn one_pass_halo_size(halo_width: f32, halo_blur: f32, text_size: f32) -> Option<(f32, f32)> {
+    if !halo_width.is_finite() || halo_width <= 0.0 {
+        return None;
+    }
+    let cap = if text_size.is_finite() && text_size > 0.0 { (text_size / 4.0).min(HALO_MAX_REACH_PX) } else { HALO_MAX_REACH_PX };
+    let blur = if halo_blur.is_finite() { halo_blur.max(0.0) } else { 0.0 };
+    Some((halo_width.min(cap), blur.min(cap / HALO_BLUR_PIXELS_PER_POINT)))
+}
+
+/// How far a one-pass halo reaches out of its glyph, in physical pixels.
+fn one_pass_halo_reach(width: f32, blur: f32) -> f32 {
+    let gamma = blur * HALO_BLUR_PIXELS_PER_POINT;
+    if gamma >= 0.5 {
+        width.max(1.0) + gamma + 0.5
+    } else {
+        width.max(1.0) + 1.0
+    }
+}
+
+/// The weight a source pixel at distance `d` (centre to centre) gives the
+/// halo. A fully covered pixel's centre sits about half a pixel inside the
+/// glyph's edge, so the halo's own edge, `width` out from the glyph's edge
+/// as in Mapbox's SDF shader, is `width + 0.5` from it: full to `width`,
+/// then an antialiased pixel-wide rim. `width` is at least one pixel, the
+/// copies' floor. With a blur, Mapbox's smoothstep fade from
+/// `width - gamma` to `width + gamma` ([`HALO_BLUR_PIXELS_PER_POINT`]),
+/// measured from that same edge.
+fn halo_kernel_weight(d: f32, width: f32, blur: f32) -> f32 {
+    let width = width.max(1.0);
+    let gamma = blur * HALO_BLUR_PIXELS_PER_POINT;
+    if gamma >= 0.5 {
+        let t = ((d - 0.5 - (width - gamma)) / (2.0 * gamma)).clamp(0.0, 1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    } else {
+        (width + 1.0 - d).clamp(0.0, 1.0)
+    }
+}
+
+/// Dilates a coverage mask: each output pixel is the largest
+/// `coverage * weight(distance)` over the source pixels near it. Returns the
+/// padded mask and the pad.
+pub(crate) fn dilate_coverage(coverage: &[u8], width: usize, height: usize, halo_width: f32, halo_blur: f32) -> (Vec<u8>, usize) {
+    // `HaloGlyphs::frame` caps both (`one_pass_halo_size`); this bounds the
+    // kernel for any other caller.
+    let halo_width = halo_width.min(HALO_MAX_REACH_PX);
+    let halo_blur = halo_blur.min(HALO_MAX_REACH_PX / HALO_BLUR_PIXELS_PER_POINT);
+    let reach = one_pass_halo_reach(halo_width, halo_blur);
+    let pad = reach.ceil() as usize;
+    let span = 2 * pad + 1;
+    // One row of weights for each kernel row `dy` (0 where the kernel does
+    // not reach: `c * 0` never raises an output, which starts at 0), so
+    // the inner loop runs over contiguous memory and vectorises. Rows the
+    // kernel does not reach at all are skipped. Each (source, target) pair
+    // computes the same `c * w` as a sparse kernel would, and `max` does
+    // not depend on order, so the mask is the same bit for bit.
+    let rows: Vec<(usize, Vec<f32>)> = (0..span)
+        .filter_map(|ky| {
+            let dy = ky as isize - pad as isize;
+            let row: Vec<f32> = (0..span)
+                .map(|kx| {
+                    let dx = kx as isize - pad as isize;
+                    halo_kernel_weight(((dx * dx + dy * dy) as f32).sqrt(), halo_width, halo_blur).max(0.0)
+                })
+                .collect();
+            row.iter().any(|w| *w > 0.0).then_some((ky, row))
+        })
+        .collect();
+    let out_w = width + 2 * pad;
+    let out_h = height + 2 * pad;
+    let mut out = vec![0f32; out_w * out_h];
+    for y in 0..height {
+        for x in 0..width {
+            let c = coverage[y * width + x];
+            if c == 0 {
+                continue;
+            }
+            let c = c as f32 / 255.0;
+            // Source (x, y) sits at (x + pad, y + pad) in the output, so
+            // kernel cell (kx, ky) lands on output (x + kx, y + ky).
+            for (ky, row) in &rows {
+                let start = (y + ky) * out_w + x;
+                for (o, w) in out[start..start + span].iter_mut().zip(row) {
+                    *o = o.max(c * w);
+                }
+            }
+        }
+    }
+    (out.into_iter().map(|v| (v * 255.0).round() as u8).collect(), pad)
+}
+
+impl HaloGlyphs {
+    pub(crate) fn with_limits(id_limit: usize, budget: usize) -> Self {
+        Self {
+            entries: HashMap::default(),
+            ids: HashMap::default(),
+            owners: Vec::new(),
+            retired: Vec::new(),
+            free: Vec::new(),
+            id_limit: id_limit.min(HALO_ID_LIMIT),
+            bytes: 0,
+            budget,
+            frame: 0,
+            reset_atlas: false,
+            deferred: 0,
+            starved: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// The bytes the cache holds: bitmaps plus a fixed cost for each entry.
+    #[allow(dead_code)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// How many halo glyphs are live.
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether glyphon must get a new, empty atlas before this frame's
+    /// `prepare` (some id was given to a new glyph while glyphon may still
+    /// hold the old one's bitmap). Reading it clears it.
+    pub(crate) fn take_atlas_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset_atlas)
+    }
+
+    /// The halo glyph of `glyph` at this width and blur: rasterised and
+    /// dilated on first use. `None` for a glyph with no pixels (a space).
+    fn placement(
+        &mut self,
+        glyph: glyphon::cosmic_text::CacheKey,
+        width_q: u16,
+        blur_q: u16,
+        font_system: &mut glyphon::FontSystem,
+        swash: &mut glyphon::SwashCache,
+    ) -> Option<HaloPlacement> {
+        self.placement_with(HaloGlyphKey { glyph, width_q, blur_q }, |key| Self::rasterise(key, font_system, swash))
+    }
+
+    /// [`Self::placement`] with the rasteriser as an argument (the tests
+    /// give a fake one).
+    fn placement_with(
+        &mut self,
+        key: HaloGlyphKey,
+        rasterise: impl FnOnce(HaloGlyphKey) -> Option<(Vec<u8>, i32, i32, u16, u16)>,
+    ) -> Option<HaloPlacement> {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = self.frame;
+            self.hits += 1;
+            return entry.placement;
+        }
+        self.misses += 1;
+        let (placement, bitmap, starved) = match rasterise(key) {
+            // `id_for` fails only when this one frame draws every id
+            // already: the entry is kept, starved, without its bitmap.
+            Some((mask, x_off, y_off, width, height)) => match self.id_for(key) {
+                Some(id) => (Some(HaloPlacement { id, x_off, y_off, width, height }), mask, false),
+                None => (None, Vec::new(), true),
+            },
+            None => (None, Vec::new(), false),
+        };
+        self.bytes += bitmap.len() + HALO_ENTRY_OVERHEAD;
+        self.starved += usize::from(starved);
+        self.entries.insert(key, HaloEntry { placement, bitmap, last_used: self.frame, starved });
+        placement
+    }
+
+    /// The unbinned key of `key`: what an id is shared by.
+    fn unbinned(key: HaloGlyphKey) -> HaloGlyphKey {
+        HaloGlyphKey {
+            glyph: glyphon::cosmic_text::CacheKey {
+                x_bin: glyphon::SubpixelBin::Zero,
+                y_bin: glyphon::SubpixelBin::Zero,
+                ..key.glyph
+            },
+            ..key
+        }
+    }
+
+    /// The id for a new entry `key`, and one more user of it.
+    fn id_for(&mut self, key: HaloGlyphKey) -> Option<glyphon::CustomGlyphId> {
+        let unbinned = Self::unbinned(key);
+        if let Some((id, users)) = self.ids.get_mut(&unbinned) {
+            *users += 1;
+            return Some(*id);
+        }
+        let id = match self.free.pop() {
+            Some(id) => id,
+            None if self.owners.len() < self.id_limit => {
+                self.owners.push(None);
+                (self.owners.len() - 1) as glyphon::CustomGlyphId
+            }
+            None => {
+                // Every id is taken: drop what this frame does not draw,
+                // and start glyphon on a new atlas so the retired ids are
+                // safe to give out again.
+                self.evict_older_than(self.frame, 0);
+                self.free.append(&mut self.retired);
+                self.reset_atlas = true;
+                self.free.pop()?
+            }
+        };
+        self.owners[id as usize] = Some(unbinned);
+        self.ids.insert(unbinned, (id, 1));
+        Some(id)
+    }
+
+    /// Drops the least recently drawn entries not drawn in `frame` or
+    /// later, until the cache holds at most `target` bytes.
+    fn evict_older_than(&mut self, frame: u64, target: usize) {
+        let mut old: Vec<(u64, HaloGlyphKey)> =
+            self.entries.iter().filter(|(_, e)| e.last_used < frame).map(|(k, e)| (e.last_used, *k)).collect();
+        old.sort_unstable_by_key(|(used, _)| *used);
+        for (_, key) in old {
+            if self.bytes <= target {
+                break;
+            }
+            let Some(entry) = self.entries.remove(&key) else { continue };
+            self.bytes -= entry.bitmap.len() + HALO_ENTRY_OVERHEAD;
+            self.starved -= usize::from(entry.starved);
+            if entry.placement.is_some() {
+                let unbinned = Self::unbinned(key);
+                if let Some((id, users)) = self.ids.get_mut(&unbinned) {
+                    *users -= 1;
+                    if *users == 0 {
+                        let id = *id;
+                        self.ids.remove(&unbinned);
+                        self.owners[id as usize] = None;
+                        self.retired.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The dilated mask of a halo glyph and where it sits against its fill
+    /// glyph: `(mask, x_off, y_off, width, height)`. `None` for a glyph with
+    /// no pixels.
+    fn rasterise(
+        key: HaloGlyphKey,
+        font_system: &mut glyphon::FontSystem,
+        swash: &mut glyphon::SwashCache,
+    ) -> Option<(Vec<u8>, i32, i32, u16, u16)> {
+        let image = swash.get_image_uncached(font_system, key.glyph)?;
+        let (w, h) = (image.placement.width as usize, image.placement.height as usize);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bytes_per_pixel = image.data.len() / (w * h);
+        let coverage: Vec<u8> = match image.content {
+            glyphon::SwashContent::Mask => image.data,
+            glyphon::SwashContent::Color => image.data.as_chunks::<4>().0.iter().map(|p| p[3]).collect(),
+            glyphon::SwashContent::SubpixelMask => {
+                image.data.chunks_exact(bytes_per_pixel.max(1)).map(|p| p.iter().take(3).copied().max().unwrap_or(0)).collect()
+            }
+        };
+        if coverage.len() != w * h {
+            return None;
+        }
+        let halo_width = key.width_q as f32 / HALO_QUANTUM;
+        let halo_blur = key.blur_q as f32 / HALO_QUANTUM;
+        // The bitmap's sides are `u16` in glyphon: a glyph that would not
+        // fit gets no halo rather than a truncated one.
+        let pad = one_pass_halo_reach(halo_width, halo_blur).ceil() as usize;
+        let (out_w, out_h) = (u16::try_from(w + 2 * pad).ok()?, u16::try_from(h + 2 * pad).ok()?);
+        let (mask, pad) = dilate_coverage(&coverage, w, h, halo_width, halo_blur);
+        debug_assert_eq!(mask.len(), usize::from(out_w) * usize::from(out_h));
+        Some((mask, image.placement.left - pad as i32, -image.placement.top - pad as i32, out_w, out_h))
+    }
+
+    /// glyphon's request for a halo glyph's bitmap (an atlas miss).
+    ///
+    /// Never `None`: glyphon's `InnerAtlas::grow` re-rasterises every glyph
+    /// its atlas holds and panics on a `None` for one it rasterised before.
+    /// Its atlas can hold an id whose glyph this cache dropped since (a
+    /// retired id; see the type's doc), so such a request gets an empty
+    /// mask of the asked size. No frame draws it: a retired id names no
+    /// glyph until the atlas is new, and a frame's own glyphs are all live.
+    pub(crate) fn rasterize_request(&self, request: glyphon::RasterizeCustomGlyphRequest) -> Option<glyphon::RasterizedCustomGlyph> {
+        let len = request.width as usize * request.height as usize;
+        let live = self.owners.get(request.id as usize).copied().flatten().and_then(|owner| {
+            let key = HaloGlyphKey {
+                glyph: glyphon::cosmic_text::CacheKey { x_bin: request.x_bin, y_bin: request.y_bin, ..owner.glyph },
+                ..owner
+            };
+            self.entries.get(&key).map(|entry| &entry.bitmap)
+        });
+        debug_assert!(live.is_none_or(|data| data.len() == len), "a live halo glyph's bitmap has the size glyphon asks for");
+        let data = live.filter(|data| data.len() == len).cloned().unwrap_or_else(|| vec![0; len]);
+        Some(glyphon::RasterizedCustomGlyph { data, content_type: glyphon::ContentType::Mask })
+    }
+
+    /// Labels of the last [`Self::frame`] whose halo waited for the raster
+    /// allowance.
+    pub(crate) fn deferred(&self) -> usize {
+        self.deferred
+    }
+
+    /// Every halo glyph one frame's labels draw, in label order. Ends with
+    /// the byte budget: past it, the least recently drawn glyphs that this
+    /// frame does not draw are dropped, down to three quarters of it.
+    ///
+    /// `raster_allowance` bounds the new halo rasters of a live frame
+    /// ([`HALO_RASTERS_PER_FRAME`]); `None` (a capture) rasters all. The
+    /// first label that needs rasters always gets them. A label past the
+    /// allowance draws the nearest cached width of its halo, or no halo,
+    /// and counts in [`Self::deferred`]: the shell draws another frame, so
+    /// a settled frame is the same as without an allowance.
+    pub(crate) fn frame(
+        &mut self,
+        symbol_text: &[(LabelDraw, Option<CollisionBox>)],
+        shape_cache: &LabelShapeCache,
+        font_system: &mut glyphon::FontSystem,
+        swash: &mut glyphon::SwashCache,
+        raster_allowance: Option<usize>,
+    ) -> HaloFrame {
+        self.begin_frame();
+        let mut allowance = raster_allowance;
+        let mut rastered_any = false;
+        let mut frame = HaloFrame { glyphs: Vec::new(), ranges: Vec::with_capacity(symbol_text.len()) };
+        for ((key, left, top, _, halo_width, halo_color, halo_blur), _) in symbol_text {
+            let start = frame.glyphs.len();
+            let halo = one_pass_halo_size(*halo_width, *halo_blur, f32::from_bits(key.1));
+            if let (Some((halo_width, blur)), Some(shaped)) = (halo, shape_cache.get(key)) {
+                let width_q = (halo_width * HALO_QUANTUM).round().clamp(1.0, u16::MAX as f32) as u16;
+                let blur_q = (blur * HALO_QUANTUM).round().min(u16::MAX as f32) as u16;
+                let color = rgba_to_glyphon(*halo_color);
+                let origin = (*left, *top);
+                let drawn = self.push_label(&mut frame.glyphs, &shaped.buffer, origin, (width_q, blur_q), color, font_system, swash, |missing| {
+                    match allowance.as_mut() {
+                        None => true,
+                        Some(left) if missing <= *left || !rastered_any => {
+                            *left = left.saturating_sub(missing);
+                            rastered_any = true;
+                            true
+                        }
+                        Some(_) => false,
+                    }
+                });
+                if !drawn {
+                    self.deferred += 1;
+                    if let Some(cached) = self.nearest_cached(&shaped.buffer, origin, width_q, blur_q) {
+                        self.push_label(&mut frame.glyphs, &shaped.buffer, origin, (cached, blur_q), color, font_system, swash, |_| false);
+                    }
+                }
+            }
+            frame.ranges.push(start..frame.glyphs.len());
+        }
+        self.end_frame();
+        frame
+    }
+
+    /// The physical glyphs of `buffer` drawn at `origin`, and each run's
+    /// rounded baseline.
+    fn label_glyphs(buffer: &glyphon::Buffer, origin: (f32, f32)) -> impl Iterator<Item = (glyphon::cosmic_text::PhysicalGlyph, f32)> + '_ {
+        buffer.layout_runs().flat_map(move |run| {
+            let line_y = run.line_y.round();
+            run.glyphs.iter().map(move |glyph| (glyph.physical(origin, 1.0), line_y))
+        })
+    }
+
+    /// How many glyphs of `buffer` at `origin` have no cached halo at
+    /// `(width_q, blur_q)`.
+    fn missing(&self, buffer: &glyphon::Buffer, origin: (f32, f32), width_q: u16, blur_q: u16) -> usize {
+        Self::label_glyphs(buffer, origin)
+            .filter(|(physical, _)| !self.entries.contains_key(&HaloGlyphKey { glyph: physical.cache_key, width_q, blur_q }))
+            .count()
+    }
+
+    /// The cached halo width nearest `width_q` (within one pixel) at which
+    /// every glyph of the label has a halo: what a label over the
+    /// allowance draws until its own width is rastered (a
+    /// zoom-interpolated `text-halo-width` steps an eighth of a pixel at a
+    /// time).
+    fn nearest_cached(&self, buffer: &glyphon::Buffer, origin: (f32, f32), width_q: u16, blur_q: u16) -> Option<u16> {
+        (1..=HALO_QUANTUM as u16).find_map(|step| {
+            [width_q.checked_sub(step).filter(|q| *q >= 1), width_q.checked_add(step)]
+                .into_iter()
+                .flatten()
+                .find(|&q| self.all_cached(buffer, origin, q, blur_q))
+        })
+    }
+
+    /// Whether every glyph of `buffer` at `origin` has a cached halo at
+    /// `(width_q, blur_q)`; stops at the first that has none (at a bucket
+    /// crossing, the very first glyph: its size is new).
+    fn all_cached(&self, buffer: &glyphon::Buffer, origin: (f32, f32), width_q: u16, blur_q: u16) -> bool {
+        Self::label_glyphs(buffer, origin)
+            .all(|(physical, _)| self.entries.contains_key(&HaloGlyphKey { glyph: physical.cache_key, width_q, blur_q }))
+    }
+
+    /// Pushes one label's halo glyphs at `(width_q, blur_q)` onto `glyphs`.
+    /// At the label's first glyph without a cached halo, `may_raster` is
+    /// asked once, with how many of its glyphs need one; on a no, nothing
+    /// of the label is pushed and this returns `false`. A label whose halo
+    /// is all cached costs one lookup a glyph, as before.
+    #[allow(clippy::too_many_arguments)]
+    fn push_label(
+        &mut self,
+        glyphs: &mut Vec<glyphon::CustomGlyph>,
+        buffer: &glyphon::Buffer,
+        origin: (f32, f32),
+        (width_q, blur_q): (u16, u16),
+        color: glyphon::Color,
+        font_system: &mut glyphon::FontSystem,
+        swash: &mut glyphon::SwashCache,
+        mut may_raster: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let start = glyphs.len();
+        let mut asked = false;
+        let (left, top) = origin;
+        for (physical, line_y) in Self::label_glyphs(buffer, origin) {
+            let key = HaloGlyphKey { glyph: physical.cache_key, width_q, blur_q };
+            let placed = match self.cached(key) {
+                Some(placed) => placed,
+                None => {
+                    if !asked {
+                        asked = true;
+                        if !may_raster(self.missing(buffer, origin, width_q, blur_q)) {
+                            glyphs.truncate(start);
+                            return false;
+                        }
+                    }
+                    self.placement(physical.cache_key, width_q, blur_q, font_system, swash)
+                }
+            };
+            let Some(placed) = placed else { continue };
+            // glyphon bins the custom glyph's x itself; aim at the bin's
+            // centre so it lands in the fill's bin.
+            let x = physical.x as f32 + physical.cache_key.x_bin.as_float() + placed.x_off as f32;
+            let y = line_y + physical.y as f32 + placed.y_off as f32;
+            glyphs.push(glyphon::CustomGlyph {
+                id: placed.id,
+                left: x - left,
+                top: y - top,
+                width: placed.width as f32,
+                height: placed.height as f32,
+                color: Some(color),
+                snap_to_physical_pixel: false,
+                metadata: 0,
+            });
+        }
+        true
+    }
+
+    /// A cached halo glyph's placement (`Some(None)` for one with no
+    /// pixels), marked as drawn this frame; `None` when it is not cached.
+    fn cached(&mut self, key: HaloGlyphKey) -> Option<Option<HaloPlacement>> {
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = self.frame;
+        self.hits += 1;
+        Some(entry.placement)
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame += 1;
+        self.deferred = 0;
+        // A starved glyph is rastered again once it can get an id (after
+        // the next atlas reset frees the retired ones).
+        if self.starved > 0 && (!self.free.is_empty() || self.owners.len() < self.id_limit) {
+            let Self { entries, bytes, .. } = self;
+            entries.retain(|_, entry| {
+                if entry.starved {
+                    *bytes -= HALO_ENTRY_OVERHEAD;
+                }
+                !entry.starved
+            });
+            self.starved = 0;
+        }
+    }
+
+    /// The byte budget: past it, drop the least recently drawn glyphs that
+    /// this frame does not draw, down to three quarters of it.
+    fn end_frame(&mut self) {
+        if self.bytes > self.budget {
+            self.evict_older_than(self.frame, self.budget / 4 * 3);
+        }
+    }
+}
+
+fn rgba_to_glyphon(color: crate::style::Rgba) -> glyphon::Color {
+    glyphon::Color::rgba((color.r * 255.0) as u8, (color.g * 255.0) as u8, (color.b * 255.0) as u8, (color.a * 255.0) as u8)
+}
+
+/// [`text_areas`] for the one-pass halo: ONE text area per label, its halo
+/// glyphs (`frame`) drawn before its own glyphs, both in one glyphon walk.
+pub(crate) fn text_areas_one_pass<'a>(
+    symbol_text: &'a [(LabelDraw, Option<CollisionBox>)],
+    shape_cache: &'a LabelShapeCache,
+    frame: &'a HaloFrame,
+    physical_viewport_width: f32,
+    physical_viewport_height: f32,
+) -> Vec<glyphon::TextArea<'a>> {
+    let bounds = glyphon::TextBounds {
+        left: 0,
+        top: 0,
+        right: physical_viewport_width as i32,
+        bottom: physical_viewport_height as i32,
+    };
+    symbol_text
+        .iter()
+        .zip(&frame.ranges)
+        .filter_map(|(((key, left, top, color, halo_width, _, halo_blur), clip), range)| {
+            let shaped = shape_cache.get(key)?;
+            let clipped = match clip {
+                Some(box_) => {
+                    let reach = one_pass_halo_size(*halo_width, *halo_blur, f32::from_bits(key.1))
+                        .map_or(0.0, |(width, blur)| one_pass_halo_reach(width, blur));
+                    let grown = box_.padded(reach);
+                    glyphon::TextBounds {
+                        left: grown.left.floor() as i32,
+                        top: grown.top.floor() as i32,
+                        right: grown.right.ceil() as i32,
+                        bottom: grown.bottom.ceil() as i32,
+                    }
+                }
+                None => bounds,
+            };
+            Some(glyphon::TextArea {
+                buffer: &shaped.buffer,
+                left: *left,
+                top: *top,
+                scale: 1.0,
+                bounds: clipped,
+                default_color: rgba_to_glyphon(*color),
+                custom_glyphs: &frame.glyphs[range.clone()],
+            })
+        })
+        .collect()
+}
+
+/// Prepares one frame's label text in glyphon: with [`one_pass_halo`] on
+/// (the default) the halo as one dilated glyph per glyph
+/// ([`text_areas_one_pass`]), or with the deprecated opt-out as offset
+/// copies ([`text_areas`]). Returns how many text
+/// areas it handed glyphon. `fresh_atlas` builds a new, empty atlas exactly
+/// as the caller built `atlas` (same cache, format and colour mode); it is
+/// called only in one-pass mode, when a halo glyph id is reused
+/// ([`HaloGlyphs`]); `regrow_atlas_side` is the side [`grow_text_atlas`]
+/// grew the caller's atlas to, if it did, so the new one is grown again.
+/// `halo_raster_allowance` is [`HaloGlyphs::frame`]'s: `None` in a capture,
+/// [`HALO_RASTERS_PER_FRAME`] in a live frame, which then reads
+/// [`halo_rasters_deferred`] to draw another frame.
+///
+/// glyphon's atlas growth re-rasterises every custom glyph it holds and
+/// panics if the rasteriser answers `None` for one it answered before;
+/// [`HaloGlyphs::rasterize_request`] therefore never answers `None`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_label_text(
+    renderer: &mut glyphon::TextRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    font_system: &mut glyphon::FontSystem,
+    atlas: &mut glyphon::TextAtlas,
+    viewport: &glyphon::Viewport,
+    swash: &mut glyphon::SwashCache,
+    symbol_text: &[(LabelDraw, Option<CollisionBox>)],
+    shape_cache: &LabelShapeCache,
+    physical_viewport_width: f32,
+    physical_viewport_height: f32,
+    fresh_atlas: &dyn Fn() -> glyphon::TextAtlas,
+    regrow_atlas_side: Option<u32>,
+    halo_raster_allowance: Option<usize>,
+) -> Result<usize, glyphon::PrepareError> {
+    if !one_pass_halo() {
+        let areas = text_areas(symbol_text, shape_cache, physical_viewport_width, physical_viewport_height);
+        let count = areas.len();
+        renderer.prepare(device, queue, font_system, atlas, viewport, areas, swash)?;
+        return Ok(count);
+    }
+    let mut halo = shape_cache.halo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let frame = halo.frame(symbol_text, shape_cache, font_system, swash, halo_raster_allowance);
+    if halo.take_atlas_reset() {
+        // Some id now names a different glyph than glyphon may hold under
+        // it. glyphon cannot evict one key, so it gets a new atlas; this
+        // frame rasterises its labels' glyphs into it again. A caller that
+        // grew its atlas gets the new one grown too, or glyphon's eviction
+        // becomes the steady state again.
+        *atlas = fresh_atlas();
+        if let Some(side) = regrow_atlas_side {
+            grow_text_atlas(device, queue, font_system, atlas, viewport, renderer, swash, side);
+        }
+    }
+    let areas = text_areas_one_pass(symbol_text, shape_cache, &frame, physical_viewport_width, physical_viewport_height);
+    let count = areas.len();
+    let halo = &*halo;
+    renderer.prepare_with_custom(device, queue, font_system, atlas, viewport, areas, swash, |request| halo.rasterize_request(request))?;
+    Ok(count)
+}
+
+/// How many labels of the last prepared frame drew without their own halo
+/// because the halo raster allowance ran out ([`HaloGlyphs::frame`]): a
+/// live shell draws another frame (and prepares it) while this is not zero.
+pub(crate) fn halo_rasters_deferred(shape_cache: &LabelShapeCache) -> usize {
+    shape_cache.halo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).deferred()
+}
+
 /// Walks every visible tile's symbol plan and offers each feature to
 /// [`basemap_candidate`], appending to the two lists the collision pass
 /// takes.
@@ -4430,15 +6101,37 @@ pub(crate) fn prewarm_fonts<'a>(
 /// Where `collect_candidates`' time goes, summed since the last
 /// [`collect_timing::take`]: resolving font stacks, shaping (with the
 /// line-glyph walk), and line placement (which includes glyph rastering).
-/// Relaxed atomics, so the web build pays two clock reads per label and
-/// nothing else; read only by the native `probe` build.
+/// Read only by the native `probe` build, so the clock is read only there.
+///
+/// Without `probe`, [`Stamp`] is empty and [`add`] does nothing. That is a
+/// frame-cost decision, not tidiness: these stamps are taken per label, and
+/// on the Tokyo z14 web pan they were about 5,700 clock reads a frame. In
+/// the browser one read is `window()`, `performance()` and `now()` across
+/// the wasm boundary, about 0.2 us, so the instrument alone cost about
+/// 1.1 ms of a 4.5 ms frame (`docs/measurements/2026-11-17-sdk-core-baseline.md`,
+/// the 2026-11-18 label section).
 pub(crate) mod collect_timing {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     pub(crate) static FACE_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static SHAPE_NS: AtomicU64 = AtomicU64::new(0);
     pub(crate) static LINE_NS: AtomicU64 = AtomicU64::new(0);
-    pub(crate) fn add(counter: &AtomicU64, since: crate::timing::Instant) {
-        counter.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    /// A start time under `probe`, and nothing otherwise.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Stamp(#[cfg(feature = "probe")] crate::timing::Instant);
+    impl Stamp {
+        #[inline]
+        pub(crate) fn now() -> Self {
+            Self(
+                #[cfg(feature = "probe")]
+                crate::timing::Instant::now(),
+            )
+        }
+    }
+    #[cfg_attr(not(feature = "probe"), allow(unused_variables))]
+    #[inline]
+    pub(crate) fn add(counter: &AtomicU64, since: Stamp) {
+        #[cfg(feature = "probe")]
+        counter.fetch_add(since.0.elapsed().as_nanos() as u64, Relaxed);
     }
     /// (face, shape, line) nanoseconds since the last call, and resets them.
     #[allow(dead_code)]
@@ -4798,8 +6491,8 @@ pub fn label_census<'a>(
         texts: drawn
             .into_iter()
             .filter_map(|symbol| match (symbol.text, symbol.glyphs) {
-                (Some((key, ..)), _) => Some(key.0),
-                (None, Some(run)) => Some(run.text),
+                (Some((key, ..)), _) => Some(key.0.to_string()),
+                (None, Some(run)) => Some(run.text.to_string()),
                 (None, None) => None,
             })
             .collect(),
@@ -5287,14 +6980,14 @@ mod globe_tests {
             f64::from(horizon_x - at_lon(30.0)),
         );
         let _refused_lock = crate::symbol_pass::LINE_LABELS_REFUSED_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refused_before = line_labels_refused();
+        let refused_before = line_labels_refused_on_this_thread();
         assert!(
             place(&camera, globe, tile, vec![crossing]).is_empty(),
             "a run straddling the horizon must draw nothing rather than spelling half a word \
              or scattering glyphs into space"
         );
         assert_eq!(
-            line_labels_refused() - refused_before,
+            line_labels_refused_on_this_thread() - refused_before,
             1,
             "and the refusal must be counted like every other one"
         );
@@ -7418,6 +9111,29 @@ pub(crate) struct OverlaySymbolFrame<'a> {
     pub(crate) icon_geometry: &'a HashMap<String, crate::sprite::IconGeometry>,
 }
 
+/// An overlay point symbol's `render::label_fade` tag: its feature's index
+/// mixed with `source_tag`, a number steady per source (a hash of its
+/// name). The index alone repeats across sources: 150 route sources of 16
+/// stops each drew every pin with one of 16 tags, each on 150 slots, so
+/// every tag was ambiguous and all 2,400 pins took the nearest search
+/// each frame (the top paint item in a 150-route fleet page in the browser).
+pub(crate) fn overlay_fade_tag(source_tag: u64, index: usize) -> u64 {
+    (source_tag ^ (index as u64 ^ 0x5bd1_e995).wrapping_mul(0x9e37_79b9_7f4a_7c15)) & !crate::render::label_fade::SOFT_TAG
+}
+
+/// A line-placed overlay symbol's `render::label_fade` tag: its anchor's
+/// world position (`overlay::line_symbols::WorldAnchor::at`), mixed with its
+/// source's tag. Steady while the camera moves; a soft tag
+/// (`render::label_fade::SOFT_TAG`), because a re-layout (a zoom crossing,
+/// a re-pushed line whose box grew) moves every anchor, and those new
+/// anchors take the nearest search for the opacity of the arrows they
+/// replace. Untagged, every arrow took that search on every frame: about
+/// 1.3 ms a frame for 20,000 arrows natively, 0.5 ms tagged (a synthetic
+/// zoom, 2026-11-29).
+pub(crate) fn line_symbol_fade_tag(source_tag: u64, at: (f64, f64)) -> u64 {
+    crate::render::label_fade::fade_id(4, &[source_tag, at.0.to_bits(), at.1.to_bits()]) | crate::render::label_fade::SOFT_TAG
+}
+
 /// The overlay's point-anchored symbols (a feature's `text-field` and
 /// `icon-image`) as placement candidates, each with its sort key: features
 /// with neither, under their `min_zoom`, or off screen are skipped; a
@@ -7425,10 +9141,11 @@ pub(crate) struct OverlaySymbolFrame<'a> {
 /// icon and label together. Every candidate takes the overlay's layer
 /// index ([`crate::render::label_plan::OVERLAY_LAYER_INDEX`]): placed
 /// before every basemap label, so it wins, and drawn after them. Returns
-/// how many features offered a symbol.
+/// how many features offered a symbol. Each feature comes with its sort
+/// key and its source's tag ([`overlay_fade_tag`]).
 pub(crate) fn collect_overlay_candidates<'f>(
     frame: &OverlaySymbolFrame<'_>,
-    features: impl IntoIterator<Item = (f32, &'f crate::overlay::OverlayFeature)>,
+    features: impl IntoIterator<Item = (f32, u64, &'f crate::overlay::OverlayFeature)>,
     font_system: &mut glyphon::FontSystem,
     shape_cache: &mut LabelShapeCache,
     candidates: &mut Vec<SymbolCandidate>,
@@ -7436,13 +9153,13 @@ pub(crate) fn collect_overlay_candidates<'f>(
 ) -> usize {
     let layer_index = crate::render::label_plan::OVERLAY_LAYER_INDEX;
     let mut offered = 0;
-    for (sort_key, feature) in features {
+    for (sort_key, source_tag, feature) in features {
         if feature.paint.text_field.is_none() && feature.paint.icon_image.is_none() {
             continue;
         }
         // `min_zoom`: skipped before the shaping, culling and collision, so
         // a zoomed-out view of hundreds of these costs nothing per label.
-        if !symbol_visible_at_zoom(feature.paint.min_zoom, frame.zoom) {
+        if !symbol_visible_in_zoom_range(feature.paint.min_zoom, feature.paint.max_zoom, frame.zoom) {
             continue;
         }
         let Some((screen_x, screen_y)) = overlay_symbol_screen_anchor(frame.projector, &feature.geometry) else {
@@ -7470,6 +9187,9 @@ pub(crate) fn collect_overlay_candidates<'f>(
         // A pin and its label are ONE symbol: either flag bypasses both
         // halves (`overlay_bypasses_collision`'s reasoning), so a bypassed
         // icon never stands with its label culled.
+        // The feature's place in its source, and the source: steady across
+        // frames and zooms, unlike the sort key (`render::label_fade`'s tag).
+        let fade_tag = overlay_fade_tag(source_tag, feature.index);
         if overlay_bypasses_collision(feature.paint.icon_allow_overlap, feature.paint.text_allow_overlap) {
             bypassed.push(DrawnSymbol {
                 order: (layer_index, sort_key),
@@ -7480,6 +9200,7 @@ pub(crate) fn collect_overlay_candidates<'f>(
                 glyphs: None,
                 text_box,
                 text_clip: None,
+                fade_tag: Some(fade_tag),
                 text_clip_behind_icons: feature.paint.text_clip_behind_icons,
             });
             continue;
@@ -7495,6 +9216,7 @@ pub(crate) fn collect_overlay_candidates<'f>(
             icon_box,
             text_box,
             icons,
+            fade_tag: Some(fade_tag),
             text_clip_behind_icons: feature.paint.text_clip_behind_icons,
             placement: PlacementCandidate { layer_index, sort_key, bounds },
             // A consumer's own data: two features with one string are two
@@ -7562,13 +9284,28 @@ mod overlay_candidate_tests {
         let (mut candidates, mut bypassed) = (Vec::new(), Vec::new());
         let offered = collect_overlay_candidates(
             &frame,
-            features.iter().map(|f| (f.index as f32, f)),
+            features.iter().map(|f| (f.index as f32, 0, f)),
             &mut font_system,
             &mut shape_cache,
             &mut candidates,
             &mut bypassed,
         );
         (offered, candidates, bypassed)
+    }
+
+    /// The same index in two sources is two tags (`overlay_fade_tag`): 150
+    /// route sources of 16 stops each must not share 16 ambiguous tags.
+    #[test]
+    fn the_same_index_in_two_sources_gets_two_fade_tags() {
+        let a = crate::render::label_fade::fade_id(3, "route-1");
+        let b = crate::render::label_fade::fade_id(3, "route-2");
+        let mut tags = std::collections::HashSet::new();
+        for source in [a, b] {
+            for index in 0..2_000 {
+                assert!(tags.insert(overlay_fade_tag(source, index)), "tag {index} repeats");
+            }
+        }
+        assert_eq!(overlay_fade_tag(a, 7), overlay_fade_tag(a, 7), "steady across frames");
     }
 
     fn index(camera: &Camera) -> CollisionIndex {
@@ -7662,5 +9399,964 @@ mod eye_fog_label_tests {
         let mid = horizon_visibility(fog(depth * 0.5, depth * 1.5), &anchors, anchor).expect("inside the band");
         assert!((mid - 0.5).abs() < 1e-3, "half way through the band: {mid}");
         assert_eq!(horizon_visibility(fog(depth * 0.25, depth * 0.5), &anchors, anchor), None, "past the fog: not placed");
+    }
+}
+
+#[cfg(test)]
+mod one_pass_halo_tests {
+    use super::*;
+
+    /// The sparse kernel `dilate_coverage` had before its rows were made
+    /// contiguous: the reference the row form must match bit for bit.
+    fn dilate_sparse(coverage: &[u8], width: usize, height: usize, halo_width: f32, halo_blur: f32) -> (Vec<u8>, usize) {
+        let pad = one_pass_halo_reach(halo_width, halo_blur).ceil() as usize;
+        let kernel: Vec<(isize, isize, f32)> = (-(pad as isize)..=pad as isize)
+            .flat_map(|dy| (-(pad as isize)..=pad as isize).map(move |dx| (dx, dy)))
+            .filter_map(|(dx, dy)| {
+                let w = halo_kernel_weight(((dx * dx + dy * dy) as f32).sqrt(), halo_width, halo_blur);
+                (w > 0.0).then_some((dx, dy, w))
+            })
+            .collect();
+        let out_w = width + 2 * pad;
+        let mut out = vec![0f32; out_w * (height + 2 * pad)];
+        for y in 0..height {
+            for x in 0..width {
+                let c = coverage[y * width + x];
+                if c == 0 {
+                    continue;
+                }
+                let c = c as f32 / 255.0;
+                for &(dx, dy, w) in &kernel {
+                    let i = ((y + pad) as isize + dy) as usize * out_w + ((x + pad) as isize + dx) as usize;
+                    if c * w > out[i] {
+                        out[i] = c * w;
+                    }
+                }
+            }
+        }
+        (out.into_iter().map(|v| (v * 255.0).round() as u8).collect(), pad)
+    }
+
+    #[test]
+    fn the_row_kernel_matches_the_sparse_kernel_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for (w, h) in [(1, 1), (7, 11), (23, 17), (40, 9)] {
+            let coverage: Vec<u8> = (0..w * h).map(|_| if next() % 3 == 0 { 0 } else { (next() % 256) as u8 }).collect();
+            for (hw, hb) in [(0.3, 0.0), (1.0, 0.0), (1.5, 0.0), (2.0, 0.5), (3.25, 1.0), (4.0, 2.0), (6.0, 0.0)] {
+                assert_eq!(dilate_coverage(&coverage, w, h, hw, hb), dilate_sparse(&coverage, w, h, hw, hb), "{w}x{h} width {hw} blur {hb}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hard_halo_is_an_antialiased_disc_of_the_halo_width() {
+        let (mask, pad) = dilate_coverage(&[255], 1, 1, 2.0, 0.0);
+        assert_eq!(pad, 3, "reach: width + one pixel of rim");
+        let side = 1 + 2 * pad;
+        assert_eq!(mask.len(), side * side);
+        let at = |dx: isize, dy: isize| mask[(pad as isize + dy) as usize * side + (pad as isize + dx) as usize];
+        assert_eq!(at(0, 0), 255, "the glyph's own pixel is under the halo");
+        assert_eq!(at(2, 0), 255, "full out to the halo width");
+        assert_eq!(at(1, 1), 255, "the diagonals are covered: a disc, not a cross");
+        assert_eq!(at(3, 0), 0, "nothing a whole pixel past the width");
+        let edge = at(2, 1);
+        assert!(edge > 0 && edge < 255, "the rim is antialiased, got {edge}");
+    }
+
+    #[test]
+    fn a_sub_pixel_halo_still_reaches_one_whole_pixel() {
+        let (mask, pad) = dilate_coverage(&[255], 1, 1, 0.3, 0.0);
+        let side = 1 + 2 * pad;
+        assert_eq!(mask[pad * side + pad + 1], 255, "the copies' one-pixel floor holds");
+    }
+
+    #[test]
+    fn a_blurred_halo_fades_outward_and_reaches_further() {
+        let (hard, hard_pad) = dilate_coverage(&[255], 1, 1, 1.0, 0.0);
+        let (soft, pad) = dilate_coverage(&[255], 1, 1, 1.0, 1.0);
+        assert!(pad > hard_pad, "the blur reaches past the hard edge");
+        let _ = hard;
+        let side = 1 + 2 * pad;
+        let row: Vec<u8> = (0..=pad).map(|dx| soft[pad * side + pad + dx]).collect();
+        assert!(row.windows(2).all(|w| w[0] >= w[1]), "monotone fade: {row:?}");
+        assert!(row[0] > 200 && *row.last().unwrap() < 40, "solid inside, faded at the rim: {row:?}");
+    }
+
+    #[test]
+    fn a_partial_coverage_pixel_gives_a_proportionally_faint_halo() {
+        let (mask, pad) = dilate_coverage(&[128], 1, 1, 1.0, 0.0);
+        let side = 1 + 2 * pad;
+        assert_eq!(mask[pad * side + pad + 1], 128);
+    }
+
+    /// Each halo glyph lands exactly `pad` pixels up and left of its fill
+    /// glyph's bitmap, in the fill glyph's subpixel bin: glyphon bins the
+    /// custom glyph itself, so an off-by-one here would shift every halo.
+    #[test]
+    fn every_halo_glyph_is_centred_on_its_fill_glyph() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let mut swash = glyphon::SwashCache::new();
+        let mut shape_cache = LabelShapeCache::new();
+        let face = crate::font_fallback::ResolvedFace::chrome();
+        let justify = crate::overlay::paint::TextJustify::Center;
+        let _ = shape_cache.get_or_shape(&mut font_system, "Tokyo Station", 15.0, None, justify, &face);
+        let key = LabelShapeCache::key("Tokyo Station", 15.0, None, justify, &face);
+        let black = crate::style::Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let white = crate::style::Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        for (left, top) in [(100.3_f32, 50.0_f32), (100.62, 51.0), (-3.4, 7.0), (240.9, 12.0)] {
+            let symbol_text = vec![
+                ((key.clone(), left, top, black, 1.5, white, 0.0), None),
+                ((key.clone(), left, top + 40.0, black, 0.0, white, 0.0), None),
+            ];
+            let mut halo = HaloGlyphs::default();
+            let frame = halo.frame(&symbol_text, &shape_cache, &mut font_system, &mut swash, None);
+            let shaped = shape_cache.get(&key).expect("shaped");
+            let fills: Vec<(i32, i32, glyphon::SubpixelBin)> = shaped
+                .buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    let line_y = run.line_y.round() as i32;
+                    run.glyphs.iter().map(move |g| (g.physical((left, top), 1.0), line_y)).collect::<Vec<_>>()
+                })
+                .filter_map(|(physical, line_y)| {
+                    let image = swash.get_image_uncached(&mut font_system, physical.cache_key)?;
+                    (image.placement.width > 0 && image.placement.height > 0).then(|| {
+                        (physical.x + image.placement.left, line_y + physical.y - image.placement.top, physical.cache_key.x_bin)
+                    })
+                })
+                .collect();
+            assert_eq!(frame.ranges[0].len(), fills.len(), "one halo glyph per inked fill glyph");
+            assert!(frame.ranges[1].is_empty(), "a label with no halo width gets no halo glyphs");
+            let pad = one_pass_halo_reach(1.5, 0.0).ceil() as i32;
+            for (glyph, (fx, fy, bin)) in frame.glyphs[frame.ranges[0].clone()].iter().zip(&fills) {
+                let (x, x_bin) = glyphon::SubpixelBin::new(left + glyph.left);
+                let (y, y_bin) = glyphon::SubpixelBin::new(top + glyph.top);
+                assert_eq!((x, y), (fx - pad, fy - pad), "at origin ({left}, {top})");
+                assert_eq!((x_bin, y_bin), (*bin, glyphon::SubpixelBin::Zero));
+                let request = glyphon::RasterizeCustomGlyphRequest {
+                    id: glyph.id,
+                    width: glyph.width as u16,
+                    height: glyph.height as u16,
+                    x_bin,
+                    y_bin,
+                    scale: 1.0,
+                };
+                assert!(halo.rasterize_request(request).is_some(), "glyphon's request finds the bitmap");
+            }
+            let areas = text_areas_one_pass(&symbol_text, &shape_cache, &frame, 800.0, 600.0);
+            assert_eq!(areas.len(), 2, "one text area per label, not one per halo copy");
+            assert_eq!(areas[0].custom_glyphs.len(), fills.len());
+        }
+    }
+
+    /// `count` distinct halo glyph keys, each its own id (no two share an
+    /// unbinned key), with a 2x3 fake mask whose bytes name the key.
+    fn fake_keys(font_system: &glyphon::FontSystem, count: usize) -> Vec<HaloGlyphKey> {
+        let font_id = font_system.db().faces().next().expect("a face").id;
+        (0..count)
+            .map(|i| HaloGlyphKey {
+                glyph: glyphon::cosmic_text::CacheKey {
+                    font_id,
+                    glyph_id: (i % 1000) as u16,
+                    font_size_bits: (10.0f32 + (i / 1000) as f32).to_bits(),
+                    x_bin: glyphon::SubpixelBin::Zero,
+                    y_bin: glyphon::SubpixelBin::Zero,
+                    font_weight: glyphon::fontdb::Weight::NORMAL,
+                    flags: glyphon::cosmic_text::CacheKeyFlags::empty(),
+                },
+                width_q: 8,
+                blur_q: 0,
+            })
+            .collect()
+    }
+
+    fn fake_mask(key: HaloGlyphKey) -> Option<(Vec<u8>, i32, i32, u16, u16)> {
+        let tag = (key.glyph.glyph_id as u8) ^ (key.glyph.font_size_bits as u8);
+        Some((vec![tag; 6], 0, 0, 2, 3))
+    }
+
+    fn request(id: glyphon::CustomGlyphId) -> glyphon::RasterizeCustomGlyphRequest {
+        glyphon::RasterizeCustomGlyphRequest {
+            id,
+            width: 2,
+            height: 3,
+            x_bin: glyphon::SubpixelBin::Zero,
+            y_bin: glyphon::SubpixelBin::Zero,
+            scale: 1.0,
+        }
+    }
+
+    /// 80,000 distinct halo glyphs, 1,000 new ones a frame, with a budget
+    /// that never drops one: past the 65,536th the ids run out, and every
+    /// glyph still gets a halo -- the ids of glyphs not drawn this frame are
+    /// reused, and glyphon is told to start a new atlas first.
+    #[test]
+    fn more_than_65535_distinct_halo_glyphs_all_get_a_halo() {
+        let font_system = crate::font_fallback::new_font_system();
+        let keys = fake_keys(&font_system, 80_000);
+        let mut halo = HaloGlyphs::with_limits(HALO_ID_LIMIT, usize::MAX);
+        let mut resets = 0;
+        for chunk in keys.chunks(1_000) {
+            halo.begin_frame();
+            let mut ids = HashSet::new();
+            for key in chunk {
+                let placed = halo.placement_with(*key, fake_mask).expect("every glyph gets a halo");
+                assert!(ids.insert(placed.id), "two glyphs of one frame share id {}", placed.id);
+            }
+            halo.end_frame();
+            if halo.take_atlas_reset() {
+                resets += 1;
+            }
+            // glyphon's request for each id of this frame finds THIS
+            // frame's glyph, not the one that had the id before.
+            for key in chunk {
+                let id = halo.placement_with(*key, |_| panic!("a hit")).expect("live").id;
+                let got = halo.rasterize_request(request(id)).expect("the bitmap");
+                assert_eq!(got.data, fake_mask(*key).unwrap().0);
+            }
+        }
+        assert_eq!(halo.misses, 80_000);
+        assert!(resets >= 1, "the ids ran out, so glyphon had to get a new atlas");
+        assert!(halo.owners.len() <= HALO_ID_LIMIT);
+    }
+
+    /// An id whose glyph the byte budget dropped is not given out again
+    /// before glyphon's atlas is new: glyphon may still hold its bitmap.
+    #[test]
+    fn a_dropped_glyphs_id_waits_for_a_new_atlas() {
+        let font_system = crate::font_fallback::new_font_system();
+        let keys = fake_keys(&font_system, 600);
+        let entry = 6 + HALO_ENTRY_OVERHEAD;
+        let mut halo = HaloGlyphs::with_limits(300, entry * 100);
+        // Every id given out since glyphon's atlas was last new.
+        let mut since_reset = HashSet::new();
+        let mut resets = 0;
+        for chunk in keys.chunks(50) {
+            halo.begin_frame();
+            for key in chunk {
+                let id = halo.placement_with(*key, fake_mask).expect("a halo").id;
+                // The reset is raised by the very call that reuses an id,
+                // and the caller acts on it before this frame's `prepare`.
+                if halo.take_atlas_reset() {
+                    resets += 1;
+                    since_reset.clear();
+                }
+                assert!(since_reset.insert(id), "id {id} reused without a new atlas");
+            }
+            halo.end_frame();
+            assert!(halo.bytes() <= entry * 100, "the budget holds: {}", halo.bytes());
+        }
+        assert!(resets >= 1, "300 ids for 600 glyphs: a reset happened");
+    }
+
+    /// The byte budget never drops a glyph the frame draws, and a dropped
+    /// glyph that comes back is rasterised again.
+    #[test]
+    fn the_budget_keeps_this_frames_glyphs_and_rerasters_a_dropped_one() {
+        let font_system = crate::font_fallback::new_font_system();
+        let keys = fake_keys(&font_system, 20);
+        let entry = 6 + HALO_ENTRY_OVERHEAD;
+        let mut halo = HaloGlyphs::with_limits(HALO_ID_LIMIT, entry * 4);
+        halo.begin_frame();
+        for key in &keys[..10] {
+            halo.placement_with(*key, fake_mask);
+        }
+        halo.end_frame();
+        assert_eq!(halo.len(), 10, "over budget, but all ten are this frame's");
+        halo.begin_frame();
+        halo.placement_with(keys[10], fake_mask);
+        halo.end_frame();
+        assert!(halo.len() <= 3 && halo.entries.contains_key(&keys[10]));
+        let misses = halo.misses;
+        halo.begin_frame();
+        halo.placement_with(keys[0], fake_mask);
+        assert_eq!(halo.misses, misses + 1, "rastered again");
+    }
+
+    /// One shaped label for the halo tests: its key and the cache.
+    fn shaped(text: &str, size: f32) -> (LabelKey, LabelShapeCache, glyphon::FontSystem) {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let mut shape_cache = LabelShapeCache::new();
+        let face = crate::font_fallback::ResolvedFace::chrome();
+        let justify = crate::overlay::paint::TextJustify::Center;
+        let _ = shape_cache.get_or_shape(&mut font_system, text, size, None, justify, &face);
+        (LabelShapeCache::key(text, size, None, justify, &face), shape_cache, font_system)
+    }
+
+    const BLACK: crate::style::Rgba = crate::style::Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+    const WHITE: crate::style::Rgba = crate::style::Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+
+    /// `text-halo-width: 200` (and a blur of 200) on 16 px text draws
+    /// MapLibre's quarter-size halo: the bitmaps are the glyph plus 4 px
+    /// and a rim, not 200 px, and no side is truncated.
+    #[test]
+    fn a_huge_halo_width_is_capped_at_a_quarter_of_the_text_size() {
+        assert_eq!(one_pass_halo_size(200.0, 0.0, 16.0), Some((4.0, 0.0)));
+        assert_eq!(one_pass_halo_size(200.0, 200.0, 16.0), Some((4.0, 4.0 / HALO_BLUR_PIXELS_PER_POINT)));
+        assert_eq!(one_pass_halo_size(200.0, 0.0, 4000.0), Some((HALO_MAX_REACH_PX, 0.0)), "and at most the hard cap");
+        assert_eq!(one_pass_halo_size(1.5, 0.5, 16.0), Some((1.5, 0.5)), "an ordinary halo is untouched");
+        assert_eq!(one_pass_halo_size(0.0, 1.0, 16.0), None);
+        let (key, shape_cache, mut font_system) = shaped("Shinjuku", 16.0);
+        let mut swash = glyphon::SwashCache::new();
+        let mut halo = HaloGlyphs::default();
+        for blur in [0.0, 200.0] {
+            let symbol_text = vec![((key.clone(), 10.0, 10.0, BLACK, 200.0, WHITE, blur), None)];
+            let started = crate::timing::Instant::now();
+            let frame = halo.frame(&symbol_text, &shape_cache, &mut font_system, &mut swash, None);
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "bounded work");
+            assert!(!frame.glyphs.is_empty());
+            let (width, blur) = one_pass_halo_size(200.0, blur, 16.0).unwrap();
+            let pad = one_pass_halo_reach(width, blur).ceil();
+            for glyph in &frame.glyphs {
+                assert!(glyph.width <= 16.0 * 2.0 + 2.0 * pad && glyph.height <= 16.0 * 2.0 + 2.0 * pad, "{glyph:?}");
+            }
+        }
+        // The kernel itself is bounded for any caller.
+        let (mask, pad) = dilate_coverage(&[255], 1, 1, 200.0, 0.0);
+        assert_eq!(pad, one_pass_halo_reach(HALO_MAX_REACH_PX, 0.0).ceil() as usize);
+        assert_eq!(mask.len(), (1 + 2 * pad) * (1 + 2 * pad));
+    }
+
+    /// A live frame rasters at most the allowance of new halo glyphs (the
+    /// first label always), draws the rest without a halo and says so;
+    /// the frames after finish them, and the settled frame is the frame
+    /// without an allowance, glyph for glyph.
+    #[test]
+    fn the_raster_allowance_spreads_halos_and_settles_on_the_same_frame() {
+        let (key, mut shape_cache, mut font_system) = shaped("Marunouchi", 14.0);
+        let justify = crate::overlay::paint::TextJustify::Center;
+        let face = crate::font_fallback::ResolvedFace::chrome();
+        let _ = shape_cache.get_or_shape(&mut font_system, "Yurakucho", 14.0, None, justify, &face);
+        let other = LabelShapeCache::key("Yurakucho", 14.0, None, justify, &face);
+        let symbol_text = vec![
+            ((key.clone(), 10.0, 10.0, BLACK, 1.5, WHITE, 0.0), None),
+            ((other.clone(), 10.0, 60.0, BLACK, 1.5, WHITE, 0.0), None),
+            ((key.clone(), 10.0, 110.0, BLACK, 3.5, WHITE, 0.0), None),
+        ];
+        let mut swash = glyphon::SwashCache::new();
+        let reference = HaloGlyphs::default().frame(&symbol_text, &shape_cache, &mut font_system, &mut swash, None);
+        let summary = |frame: &HaloFrame| -> Vec<String> {
+            frame.ranges.iter().map(|r| format!("{:?}", frame.glyphs[r.clone()].iter().map(|g| (g.left, g.top, g.width, g.height)).collect::<Vec<_>>())).collect()
+        };
+        let mut halo = HaloGlyphs::default();
+        let first = halo.frame(&symbol_text, &shape_cache, &mut font_system, &mut swash, Some(1));
+        assert!(!first.ranges[0].is_empty(), "the first label always gets its halo");
+        assert_eq!(halo.deferred(), 2, "the others wait");
+        assert!(first.ranges[1].is_empty() && first.ranges[2].is_empty(), "drawn without a halo meanwhile");
+        let mut frames = 1;
+        let settled = loop {
+            let frame = halo.frame(&symbol_text, &shape_cache, &mut font_system, &mut swash, Some(1));
+            frames += 1;
+            if halo.deferred() == 0 {
+                break frame;
+            }
+            assert!(frames < 10);
+        };
+        assert_eq!(frames, 3, "one more label a frame");
+        assert_eq!(summary(&settled), summary(&reference), "the settled frame is the unrationed one");
+    }
+
+    /// A frame that draws more halo glyphs than there are ids: the glyphs
+    /// left without one are cached as starved (drawn without a halo), so
+    /// the frames after raster nothing new, `deferred` reaches 0 and the
+    /// shell stops asking for frames.
+    #[test]
+    fn id_exhaustion_converges_to_no_deferred_halo() {
+        let (key, mut shape_cache, mut font_system) = shaped("Marunouchi", 14.0);
+        let justify = crate::overlay::paint::TextJustify::Center;
+        let face = crate::font_fallback::ResolvedFace::chrome();
+        let _ = shape_cache.get_or_shape(&mut font_system, "Yurakucho Kitasenju", 14.0, None, justify, &face);
+        let other = LabelShapeCache::key("Yurakucho Kitasenju", 14.0, None, justify, &face);
+        let symbol_text = vec![
+            ((key.clone(), 10.0, 10.0, BLACK, 1.5, WHITE, 0.0), None),
+            ((other.clone(), 10.0, 60.0, BLACK, 1.5, WHITE, 0.0), None),
+        ];
+        let mut swash = glyphon::SwashCache::new();
+        // Four ids for the dozen-odd distinct glyphs of the two labels.
+        let mut halo = HaloGlyphs::with_limits(4, usize::MAX);
+        let mut frames = 0;
+        while {
+            halo.frame(&symbol_text, &shape_cache, &mut font_system, &mut swash, Some(1));
+            frames += 1;
+            halo.deferred() > 0
+        } {
+            assert!(frames < 10, "deferred stays {} after {frames} frames", halo.deferred());
+        }
+        assert!(halo.starved > 0, "the ids ran out");
+        let misses = halo.misses;
+        for _ in 0..3 {
+            halo.frame(&symbol_text, &shape_cache, &mut font_system, &mut swash, Some(1));
+            assert_eq!(halo.deferred(), 0);
+        }
+        assert_eq!(halo.misses, misses, "nothing rastered again while the ids stay taken");
+    }
+
+    /// A starved glyph gets its halo once an id is free again: the next
+    /// atlas reset frees the retired ids.
+    #[test]
+    fn a_starved_glyph_is_rastered_once_an_id_is_free() {
+        let font_system = crate::font_fallback::new_font_system();
+        let keys = fake_keys(&font_system, 4);
+        let mut halo = HaloGlyphs::with_limits(2, usize::MAX);
+        halo.begin_frame();
+        assert!(halo.placement_with(keys[0], fake_mask).is_some());
+        assert!(halo.placement_with(keys[1], fake_mask).is_some());
+        assert!(halo.placement_with(keys[2], fake_mask).is_none(), "no id left this frame");
+        halo.end_frame();
+        // The next frame draws the starved glyph (cached, no raster) and a
+        // new one: the reset drops the two not drawn and frees their ids.
+        halo.begin_frame();
+        let misses = halo.misses;
+        assert!(halo.placement_with(keys[2], |_| panic!("cached")).is_none());
+        assert_eq!(halo.misses, misses);
+        assert!(halo.placement_with(keys[3], fake_mask).is_some());
+        assert!(halo.take_atlas_reset());
+        halo.end_frame();
+        halo.begin_frame();
+        assert!(halo.placement_with(keys[2], fake_mask).is_some(), "rastered again, with an id");
+        assert_eq!(halo.starved, 0);
+    }
+
+    /// A zoom-interpolated halo width steps an eighth of a pixel: over the
+    /// allowance, a label keeps drawing its cached halo of the nearest
+    /// width rather than none, until its own is rastered.
+    #[test]
+    fn a_label_over_the_allowance_keeps_its_nearest_cached_halo() {
+        let (key, shape_cache, mut font_system) = shaped("Ginza", 14.0);
+        let mut swash = glyphon::SwashCache::new();
+        let mut halo = HaloGlyphs::default();
+        let at = |width: f32, y: f32| ((key.clone(), 10.0, y, BLACK, width, WHITE, 0.0), None);
+        let before = halo.frame(&[at(1.5, 10.0)], &shape_cache, &mut font_system, &mut swash, None);
+        // A new label takes the allowance; the old one's width moves 1/8 px.
+        let new_label = ((key.clone(), 10.0, 200.0, BLACK, 3.0, WHITE, 0.0), None);
+        let frame = halo.frame(&[new_label, at(1.625, 10.0)], &shape_cache, &mut font_system, &mut swash, Some(0));
+        assert_eq!(halo.deferred(), 1);
+        let kept: Vec<_> = frame.glyphs[frame.ranges[1].clone()].iter().map(|g| (g.id, g.width)).collect();
+        let was: Vec<_> = before.glyphs.iter().map(|g| (g.id, g.width)).collect();
+        assert_eq!(kept, was, "the 1.5 px halo, cached, stands in");
+    }
+
+    /// glyphon's atlas growth re-rasterises every custom glyph it holds and
+    /// panics on `None`: an id this cache no longer knows gets an empty
+    /// mask of the asked size.
+    #[test]
+    fn a_request_for_a_dropped_glyph_gets_an_empty_mask() {
+        let halo = HaloGlyphs::default();
+        let request = glyphon::RasterizeCustomGlyphRequest {
+            id: 77,
+            width: 5,
+            height: 4,
+            x_bin: glyphon::SubpixelBin::Zero,
+            y_bin: glyphon::SubpixelBin::Zero,
+            scale: 1.0,
+        };
+        let raster = halo.rasterize_request(request).expect("never None");
+        assert_eq!(raster.data, vec![0; 20]);
+        assert_eq!(raster.content_type, glyphon::ContentType::Mask);
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_copies_are_asked_for() {
+        // The default path is the one-pass halo. The environment is not set
+        // in the test run, so the first read is on.
+        if std::env::var_os("GPUI_MAP_HALO").is_none() && ONE_PASS_HALO.load(std::sync::atomic::Ordering::Relaxed) != 1 {
+            assert!(one_pass_halo());
+        }
+        assert!(halo_env_asks_for_copies(Some("copies")));
+        assert!(!halo_env_asks_for_copies(None));
+        assert!(!halo_env_asks_for_copies(Some("one-pass")));
+        assert!(!halo_env_asks_for_copies(Some("")));
+    }
+}
+
+#[cfg(test)]
+mod label_warm_tests {
+    use super::globe_tests::point_label;
+    use super::*;
+
+    const TILE: TileId = TileId { z: 14, x: 8192, y: 8192 };
+
+    /// A flat camera over `TILE`'s middle at `zoom`.
+    fn camera(zoom: f64) -> Camera {
+        let (lon, lat) = crate::geo::tile_xy_to_lon_lat(8192.5, 8192.5, 14.0);
+        Camera {
+            center_lon: lon,
+            center_lat: lat,
+            zoom,
+            pitch: 0.0,
+            bearing: 0.0,
+            viewport_width_px: 1280.0,
+            viewport_height_px: 800.0,
+            fov_y: Camera::DEFAULT_FOV_Y,
+        }
+    }
+
+    /// Labels spread over the tile's middle, at `size` (a bucket's
+    /// resolved `text-size`), some of them wrapping.
+    fn plan(size: f32) -> style::SymbolPlan {
+        let features = (0..24)
+            .map(|i| {
+                let anchor = geo_types::Point::new(1200 + (i % 6) * 280, 1400 + (i / 6) * 300);
+                style::SymbolFeature {
+                    text_size: size,
+                    text_max_width_em: (i % 3 == 0).then_some(8.0),
+                    ..point_label(anchor, &format!("Station {i} Marunouchi"))
+                }
+            })
+            .collect();
+        style::SymbolPlan { features }
+    }
+
+    fn frame<'a>(camera: &'a Camera, icon_rects: &'a HashMap<String, IconRect>) -> SymbolFrame<'a> {
+        SymbolFrame {
+            occlusion: None,
+            label_paint: None,
+            camera,
+            style_layers: &[],
+            scale_factor: 1.0,
+            size_scale: 1.0,
+            collision_padding: SYMBOL_COLLISION_PADDING_LOGICAL_PX,
+            size_blend_t: 0.0,
+            icon_rects,
+            icon_atlas_size: (0, 0),
+            globe: crate::render::globe::GlobeAnchors::FLAT,
+            light: crate::render::SymbolLight::UNLIT,
+            fog: crate::render::HorizonFog::NONE,
+        }
+    }
+
+    /// The text boxes `collect_candidates` gives for `plan` at `camera`.
+    fn boxes(
+        camera: &Camera,
+        plan: &style::SymbolPlan,
+        font_system: &mut glyphon::FontSystem,
+        cache: &mut LabelShapeCache,
+    ) -> Vec<String> {
+        let icon_rects = HashMap::new();
+        let (mut candidates, mut bypassed) = (Vec::new(), Vec::new());
+        collect_candidates(
+            &frame(camera, &icon_rects),
+            std::iter::once((TILE, plan)),
+            font_system,
+            cache,
+            None,
+            &mut candidates,
+            &mut bypassed,
+        );
+        candidates.iter().map(|c| format!("{:?}", c.text_box)).collect()
+    }
+
+    #[test]
+    fn the_target_is_the_next_bucket_in_the_direction_of_the_zoom() {
+        let mut warm = LabelWarm::default();
+        assert_eq!(warm.target(13.6, true), None, "the first frame has no direction");
+        assert_eq!(warm.target(13.55, true), None, "zooming out in the upper half: the crossing is far");
+        assert_eq!(warm.target(13.45, true), Some(12), "zooming out in the lower half: the bucket below");
+        assert_eq!(warm.target(13.48, true), None, "zooming in below half way");
+        assert_eq!(warm.target(13.55, true), Some(14), "zooming in past half way: the bucket above");
+        assert_eq!(warm.target(13.55, true), None, "a frame without a zoom change warms nothing");
+        assert_eq!(warm.target(13.3, false), None, "not allowed (a globe or a story frame)");
+        let mut warm = LabelWarm::default();
+        warm.target(-0.5, true);
+        assert_eq!(warm.target(-0.4, true), None, "no bucket at a negative zoom");
+        warm.target(0.4, true);
+        assert_eq!(warm.target(0.3, true), None, "no bucket below zero");
+    }
+
+    /// A pinch delivers frames whose zoom did not move between its events.
+    /// The warm keeps its target over them (and the trim keeps its labels),
+    /// ends at the crossing, and the crossing frame shapes nothing.
+    #[test]
+    fn a_warm_outlives_frames_without_a_zoom_change() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let ahead = plan(13.0);
+        let mut cache = LabelShapeCache::new();
+        let mut warm = LabelWarm::default();
+        let mut zoom = 14.5;
+        warm.target(zoom, true);
+        for step in 0..36 {
+            if step % 3 == 0 {
+                zoom += 0.02;
+            }
+            let target = warm.target(zoom, true);
+            assert_eq!(target, Some(15), "frame {step}");
+            warm.run(target, &camera(15.0), 1.0, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, std::time::Duration::ZERO);
+            cache.end_frame_with_cap(1);
+        }
+        assert_eq!(cache.entries.len(), ahead.features.len(), "every label shaped once and kept");
+        // A small turn back on the warm's side of the half keeps it.
+        assert_eq!(warm.target(zoom - 0.01, true), Some(15));
+        warm.run(Some(15), &camera(15.0), 1.0, std::iter::empty(), &mut font_system, &mut cache, std::time::Duration::ZERO);
+        // The crossing: the warm ends, and the frame finds every label.
+        assert_eq!(warm.target(15.0, true), None, "the bucket changed");
+        let before = cache.shape_count;
+        boxes(&camera(15.0), &ahead, &mut font_system, &mut cache);
+        assert_eq!(cache.shape_count, before, "the crossing frame shaped nothing");
+        // A turn back past the half targets the other bucket.
+        let mut warm = LabelWarm::default();
+        warm.target(14.5, true);
+        assert_eq!(warm.target(14.6, true), Some(15));
+        warm.run(Some(15), &camera(15.0), 1.0, std::iter::empty(), &mut font_system, &mut cache, std::time::Duration::ZERO);
+        assert_eq!(warm.target(14.45, true), Some(13));
+    }
+
+    /// The warm builds the shape-cache key `basemap_candidate` builds, bit
+    /// for bit, on a pitched map at a scale factor of 1.5, where
+    /// `(size * scale) * ratio` and `size * (scale * ratio)` differ.
+    #[test]
+    fn a_pitched_map_at_dpr_one_and_a_half_finds_the_warmed_shapes() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let pitched = Camera { pitch: 60.0, ..camera(15.0) };
+        let size_scale = 1.5;
+        // Text sizes chosen so that at least one label's two groupings
+        // differ: otherwise this test could not fail.
+        let ahead = style::SymbolPlan {
+            features: plan(13.0)
+                .features
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| style::SymbolFeature {
+                    text_size: 11.0 + i as f32 * 0.37,
+                    // Rows from the far to the near side of the tile, so
+                    // the ratios differ.
+                    anchor: geo_types::Point::new(1000 + (i as i32 % 6) * 400, 600 + (i as i32 / 6) * 900),
+                    ..f
+                })
+                .collect(),
+        };
+        let anchors = AnchorProjection::new(&pitched, TILE, &crate::render::globe::GlobeAnchors::FLAT);
+        assert!(
+            ahead.features.iter().any(|f| {
+                let ratio = anchors.perspective_ratio(&pitched, f.anchor);
+                (f.text_size * size_scale * ratio).to_bits() != label_physical_text_size(f.text_size, size_scale, ratio).to_bits()
+            }),
+            "the fixture tells the two groupings apart"
+        );
+        let mut cache = LabelShapeCache::new();
+        let mut warm = LabelWarm::default();
+        warm.target(14.5, true);
+        let target = warm.target(14.6, true);
+        let shaped = warm.run(target, &pitched, size_scale, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, std::time::Duration::from_secs(60));
+        assert!(shaped > 0);
+        cache.end_frame();
+        let before = cache.shape_count;
+        let icon_rects = HashMap::new();
+        let frame = SymbolFrame { scale_factor: size_scale, size_scale, ..frame(&pitched, &icon_rects) };
+        let (mut candidates, mut bypassed) = (Vec::new(), Vec::new());
+        collect_candidates(&frame, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, None, &mut candidates, &mut bypassed);
+        assert!(!candidates.is_empty());
+        assert_eq!(cache.shape_count, before, "the crossing frame shaped nothing");
+    }
+
+    /// The warm shapes, ahead, exactly the keys the crossing frame's label
+    /// pass asks for: that frame shapes nothing, and its boxes are the
+    /// boxes a cold cache gives.
+    #[test]
+    fn the_crossing_frame_finds_every_label_the_warm_shaped() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let (now, ahead) = (plan(12.0), plan(13.0));
+        let mut cache = LabelShapeCache::new();
+        boxes(&camera(14.6), &now, &mut font_system, &mut cache);
+        cache.end_frame();
+        let mut warm = LabelWarm::default();
+        warm.target(14.55, true);
+        let target = warm.target(14.6, true);
+        assert_eq!(target, Some(15));
+        let shaped = warm.run(
+            target,
+            &camera(15.0),
+            1.0,
+            std::iter::once((TILE, &ahead)),
+            &mut font_system,
+            &mut cache,
+            std::time::Duration::from_secs(60),
+        );
+        assert!(shaped > 0, "the bucket ahead has new keys");
+        cache.end_frame();
+        let before = cache.shape_count;
+        let warmed = boxes(&camera(15.0), &ahead, &mut font_system, &mut cache);
+        assert_eq!(cache.shape_count, before, "the crossing frame shaped nothing");
+        assert_eq!(shaped, before - plan(12.0).features.len(), "one shape for each label of the bucket ahead");
+        let mut cold = LabelShapeCache::new();
+        assert_eq!(warmed, boxes(&camera(15.0), &ahead, &mut font_system, &mut cold), "the same boxes as a cold cache");
+        assert!(!warmed.is_empty());
+    }
+
+    /// A budget stops the walk after the shape that ran over it, and the
+    /// next frame takes it up where it stopped; a tile once warm is not
+    /// walked again.
+    #[test]
+    fn the_budget_spreads_the_shaping_over_frames() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let ahead = plan(13.0);
+        let mut cache = LabelShapeCache::new();
+        let mut warm = LabelWarm::default();
+        warm.target(14.5, true);
+        let mut frames = 0;
+        let mut zoom = 14.5;
+        loop {
+            zoom += 0.01;
+            let target = warm.target(zoom, true);
+            let shaped = warm.run(
+                target,
+                &camera(15.0),
+                1.0,
+                std::iter::once((TILE, &ahead)),
+                &mut font_system,
+                &mut cache,
+                std::time::Duration::ZERO,
+            );
+            cache.end_frame();
+            if shaped == 0 {
+                break;
+            }
+            assert_eq!(shaped, 1, "a zero budget shapes one label a frame");
+            frames += 1;
+        }
+        assert_eq!(frames, ahead.features.len(), "every label, once");
+        assert!(warm.is_done(&TILE));
+        assert_eq!(warm.shaped, ahead.features.len());
+    }
+
+    /// A frame shapes at most a budget's worth of labels whatever the
+    /// clock says (a browser's can be 1 ms coarse), and a 120 Hz display
+    /// gets half the room of a 60 Hz one.
+    #[test]
+    fn the_warm_is_capped_by_count_and_scaled_to_the_frame_interval() {
+        use std::time::Duration;
+        assert_eq!(label_warm_shape_cap(Duration::ZERO), 1);
+        assert_eq!(label_warm_shape_cap(Duration::from_millis(6)), 240);
+        let mut font_system = crate::font_fallback::new_font_system();
+        let ahead = plan(13.0);
+        let mut cache = LabelShapeCache::new();
+        let mut warm = LabelWarm::default();
+        warm.target(14.5, true);
+        let target = warm.target(14.6, true);
+        // A budget of 50 us: two labels by count, however slow the clock.
+        let shaped = warm.run(target, &camera(15.0), 1.0, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, Duration::from_micros(50));
+        assert!(shaped <= 2, "{shaped}");
+        let at_60 = label_warm_budget_in(Duration::from_millis(2), Duration::from_secs_f64(1.0 / 60.0));
+        let at_120 = label_warm_budget_in(Duration::from_millis(2), Duration::from_secs_f64(1.0 / 120.0));
+        let fixed = LABEL_WARM_FRAME - Duration::from_millis(2);
+        assert!(at_60.abs_diff(fixed) < Duration::from_micros(1), "60 Hz is the fixed frame: {at_60:?}");
+        assert!(at_120 < at_60, "{at_120:?} {at_60:?}");
+        let mut interval = FrameInterval::default();
+        assert_eq!(interval.interval(), Duration::from_secs_f64(1.0 / 60.0));
+        let t0 = crate::timing::Instant::now();
+        for i in 0..200 {
+            interval.tick(t0.after(Duration::from_secs_f64(f64::from(i) * 8.333e-3)));
+        }
+        interval.tick(t0.after(Duration::from_secs_f64(200.0 * 8.333e-3 + 2.0)));
+        assert!((interval.interval().as_secs_f64() * 1e3 - 8.333).abs() < 0.01, "an idle gap is not an interval");
+    }
+
+    /// What a shaped label holds (its glyphon buffer, line glyphs, text and
+    /// key), measured on the heap: the basis of
+    /// [`LABEL_WARM_KEEP_HARD_MAX`]'s byte budget. macOS only (the heap
+    /// counter); run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_shaped_label_bytes() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let face = crate::font_fallback::ResolvedFace::chrome();
+        let justify = crate::overlay::paint::TextJustify::Center;
+        let mut cache = LabelShapeCache::new();
+        // Warm the font system's own caches first.
+        for i in 0..200 {
+            let _ = cache.get_or_shape(&mut font_system, &format!("warmup {i} 東京駅"), 13.0, Some(130.0), justify, &face);
+        }
+        let texts: Vec<String> = (0..4000)
+            .map(|i| match i % 4 {
+                0 => format!("Station {i} Marunouchi"),
+                1 => format!("東京{i}丁目"),
+                2 => format!("Sotobori-dori {i}"),
+                _ => format!("日本橋{i}\nNihonbashi {i}"),
+            })
+            .collect();
+        let before = crate::render::alloc::heap_in_use_bytes();
+        for (i, text) in texts.iter().enumerate() {
+            let wrap = (i % 3 == 0).then_some(130.0);
+            let _ = cache.get_or_shape(&mut font_system, text, 13.0, wrap, justify, &face);
+        }
+        let after = crate::render::alloc::heap_in_use_bytes();
+        println!("shaped label: {} bytes ({} labels)", (after.saturating_sub(before)) / texts.len() as u64, texts.len());
+    }
+
+    /// Past `LABEL_WARM_KEEP_MAX` (a dense pitched view), the trim drops the
+    /// labels earlier frames drew and keeps what the running warm shaped.
+    #[test]
+    fn over_the_keep_cap_the_trim_keeps_the_warmed_labels() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let face = crate::font_fallback::ResolvedFace::chrome();
+        let justify = crate::overlay::paint::TextJustify::Center;
+        let mut cache = LabelShapeCache::new();
+        cache.keep_since = Some(cache.frame);
+        for i in 0..LABEL_WARM_KEEP_MAX + 8 {
+            let _ = cache.get_or_shape(&mut font_system, &format!("{i}"), 12.0, None, justify, &face);
+        }
+        for i in 0..5 {
+            assert!(cache.warm(&mut font_system, &format!("ahead {i}"), 13.0, None, justify, &face));
+        }
+        cache.end_frame_with_cap(1);
+        cache.end_frame_with_cap(1);
+        assert_eq!(cache.entries.len(), 5, "only the warmed labels are left");
+        cache.keep_since = None;
+        cache.end_frame_with_cap(1);
+        assert!(cache.entries.is_empty(), "and they go once the warm ends");
+    }
+
+    /// The iOS host's point-layer labels carry the overlay sentinel
+    /// (`usize::MAX`) as their layer index into `basemap_candidate`; the
+    /// per-layer face memo must not grow to it. The label is collected and
+    /// placed (the hit-test path) and takes `face_for`'s face.
+    #[test]
+    fn an_overlay_sentinel_layer_index_takes_the_stacks_face_without_a_panic() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let sentinel = crate::render::label_plan::OVERLAY_LAYER_INDEX;
+        let feature = style::SymbolFeature { layer_index: sentinel, ..point_label(geo_types::Point::new(2048, 2048), "Shibuya") };
+        let mut cache = LabelShapeCache::new();
+        let face = cache.face_for_layer(&font_system, sentinel, &feature.text_font);
+        assert_eq!(face, cache.face_for(&font_system, &feature.text_font));
+        assert!(cache.faces_by_layer.len() < FACE_MEMO_MAX_LAYERS);
+        let plan = style::SymbolPlan { features: vec![feature] };
+        let camera = camera(14.0);
+        let icon_rects = HashMap::new();
+        let (mut candidates, mut bypassed) = (Vec::new(), Vec::new());
+        collect_candidates(
+            &frame(&camera, &icon_rects),
+            std::iter::once((TILE, &plan)),
+            &mut font_system,
+            &mut cache,
+            None,
+            &mut candidates,
+            &mut bypassed,
+        );
+        assert_eq!(candidates.len(), 1);
+        let mut index = CollisionIndex::new(symbol_collision_bounds(1280.0, 800.0, 1.0));
+        let placed = place_visible_symbols(candidates, &mut index);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].order.0, sentinel);
+    }
+
+    /// A zoom that stops draws no more frames on a native shell: the grace
+    /// is a time, not a frame count, and `grace_left` says when the one
+    /// frame that ends it is due. That frame (the first after a still
+    /// period with no frames at all) ends the warm and its keep.
+    #[test]
+    fn a_still_period_without_frames_ends_the_warm_on_the_next_frame() {
+        use std::time::Duration;
+        let mut font_system = crate::font_fallback::new_font_system();
+        let ahead = plan(13.0);
+        let mut cache = LabelShapeCache::new();
+        let mut warm = LabelWarm::default();
+        let t0 = crate::timing::Instant::now();
+        warm.target_at(14.5, true, t0);
+        let last = t0.after(Duration::from_millis(16));
+        let target = warm.target_at(14.6, true, last);
+        assert_eq!(target, Some(15));
+        warm.run(target, &camera(15.0), 1.0, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, Duration::from_secs(60));
+        assert!(cache.keep_since.is_some());
+        cache.end_frame_with_cap(1);
+        assert!(!cache.entries.is_empty(), "kept while the warm runs");
+        // The last zoom frame: the shell is told when to come back.
+        assert_eq!(warm.grace_left(last), Some(LABEL_WARM_GRACE));
+        assert_eq!(warm.grace_left(last.after(Duration::from_millis(100))), Some(LABEL_WARM_GRACE - Duration::from_millis(100)));
+        // No frame for 2 s (a 120 Hz count of frames would have been 0).
+        let later = last.after(Duration::from_secs(2));
+        assert_eq!(warm.grace_left(later), None, "the grace is over");
+        assert!(warm.is_active(), "still active: no frame has run");
+        // The one frame: same zoom, no target, the warm ends.
+        let target = warm.target_at(14.6, true, later);
+        assert_eq!(target, None);
+        warm.end(&mut cache);
+        assert!(!warm.is_active() && cache.keep_since.is_none());
+        cache.end_frame_with_cap(1);
+        assert!(cache.entries.is_empty(), "the frame's trim drops what the warm shaped");
+        assert_eq!(warm.grace_left(later), None, "and asks for no further frame");
+        // A frame inside the grace keeps it, at any frame rate.
+        let mut warm = LabelWarm::default();
+        warm.target_at(14.5, true, t0);
+        let target = warm.target_at(14.6, true, t0);
+        warm.run(target, &camera(15.0), 1.0, std::iter::empty(), &mut font_system, &mut cache, Duration::ZERO);
+        for i in 1..=29 {
+            // 29 still frames at 120 Hz: 242 ms, inside the grace.
+            assert_eq!(warm.target_at(14.6, true, t0.after(Duration::from_secs_f64(f64::from(i) / 120.0))), Some(15), "frame {i}");
+        }
+    }
+
+    /// Past `LABEL_WARM_KEEP_HARD_MAX` the trim drops the warmed labels
+    /// too; the warm walks its tiles again rather than leaving them cold
+    /// for the crossing frame.
+    #[test]
+    fn past_the_hard_cap_the_warm_walks_its_tiles_again() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let face = crate::font_fallback::ResolvedFace::chrome();
+        let justify = crate::overlay::paint::TextJustify::Center;
+        let ahead = plan(13.0);
+        let mut cache = LabelShapeCache::new();
+        let mut warm = LabelWarm::default();
+        warm.target(14.5, true);
+        let target = warm.target(14.6, true);
+        warm.run(target, &camera(15.0), 1.0, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, std::time::Duration::from_secs(60));
+        assert!(warm.is_done(&TILE));
+        let n = cache.entries.len();
+        // A frame draws past the hard cap.
+        for i in 0..LABEL_WARM_KEEP_HARD_MAX {
+            let _ = cache.get_or_shape(&mut font_system, &format!("{i}"), 12.0, None, justify, &face);
+        }
+        cache.end_frame_with_cap(1);
+        cache.end_frame_with_cap(1);
+        assert!(cache.entries.is_empty(), "past the hard cap the warmed labels went too");
+        let target = warm.target(14.65, true);
+        let shaped = warm.run(target, &camera(15.0), 1.0, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, std::time::Duration::from_secs(60));
+        assert_eq!(shaped, n, "the tile is walked again");
+        assert_eq!(cache.entries.len(), n);
+    }
+
+    /// The trim keeps what a warm shaped until the crossing, though no
+    /// frame drew it; once the warm ends it is trimmed as before.
+    #[test]
+    fn warmed_labels_survive_the_trim_until_the_warm_ends() {
+        let mut font_system = crate::font_fallback::new_font_system();
+        let ahead = plan(13.0);
+        let mut cache = LabelShapeCache::new();
+        let mut warm = LabelWarm::default();
+        warm.target(14.5, true);
+        let target = warm.target(14.6, true);
+        warm.run(target, &camera(15.0), 1.0, std::iter::once((TILE, &ahead)), &mut font_system, &mut cache, std::time::Duration::from_secs(60));
+        let n = cache.entries.len();
+        assert_eq!(n, ahead.features.len());
+        assert_eq!(cache.keep_since, Some(0), "the warm keeps from its first frame");
+        for step in 1..=3 {
+            cache.end_frame_with_cap(1);
+            assert_eq!(cache.entries.len(), n, "kept over the cap while the warm runs");
+            let target = warm.target(14.6 + 0.05 * f64::from(step), true);
+            warm.run(target, &camera(15.0), 1.0, std::iter::empty(), &mut font_system, &mut cache, std::time::Duration::from_secs(60));
+        }
+        // The zoom stops: the warm outlives the grace, then ends, and the
+        // plain trim drops what no frame drew.
+        let stopped = crate::timing::Instant::now();
+        warm.target_at(14.75, true, stopped);
+        for ms in [50, 150, 240] {
+            cache.end_frame_with_cap(1);
+            assert_eq!(cache.entries.len(), n, "kept over a pause shorter than the grace");
+            let target = warm.target_at(14.75, true, stopped.after(std::time::Duration::from_millis(ms)));
+            assert_eq!(target, Some(15));
+            warm.run(target, &camera(15.0), 1.0, std::iter::empty(), &mut font_system, &mut cache, std::time::Duration::from_secs(60));
+        }
+        cache.end_frame_with_cap(1);
+        assert_eq!(cache.entries.len(), n);
+        let target = warm.target_at(14.75, true, stopped.after(LABEL_WARM_GRACE + std::time::Duration::from_millis(20)));
+        assert_eq!(target, None, "a pause past the grace ends the warm");
+        assert!(warm.is_active(), "until `run` sees it");
+        warm.run(target, &camera(15.0), 1.0, std::iter::empty(), &mut font_system, &mut cache, std::time::Duration::from_secs(60));
+        cache.end_frame_with_cap(1);
+        assert!(cache.entries.is_empty(), "trimmed as before once the warm ended");
     }
 }

@@ -200,8 +200,8 @@ fn wrap_180(degrees: f64) -> f64 {
 pub fn now_unix_seconds() -> Option<f64> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        crate::exec::SystemTime::now()
+            .duration_since(crate::exec::UNIX_EPOCH)
             .ok()
             .map(|since| since.as_secs_f64())
     }

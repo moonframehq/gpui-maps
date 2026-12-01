@@ -1565,7 +1565,7 @@ mod tests {
             let d = draw(&frame);
             assert_eq!(d.text.len(), 1, "{deg}: only the N");
             let ((key, left, top, ..), _) = &d.text[0];
-            assert_eq!(key.0, "N");
+            assert_eq!(&*key.0, "N");
             keys.push(key.clone());
             // The plate is the compass's centre.
             let p = d.plates[0];

@@ -111,6 +111,19 @@ pub mod symbol_line;
 // the wasm arm; it needs the MODULE, because the file it includes names it.
 #[path = "../../src/timing.rs"]
 pub mod timing;
+// The names of the engine's `src/exec.rs` that the files included here
+// reach (`crate::exec::...`; `speech`, `render::solar`,
+// `render::altitude_layers`, `render::gpu`). Not that file by `#[path]`: this
+// shell runs no tokio runtime. On iOS they are `std`'s, as in the engine.
+#[allow(dead_code)]
+pub mod exec {
+    pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    /// `src/exec.rs::warn`.
+    pub(crate) fn warn(message: &str) {
+        eprintln!("{message}");
+    }
+}
 // Added for this crate's label wiring: `render::glyph_atlas` and
 // `render::icon_pipeline` both name `crate::sprite` (`sdf_from_mask`, and
 // `SpriteAtlas`/`SpriteRect`/`slice_atlas` for `pack_icon_atlas`), and

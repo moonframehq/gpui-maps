@@ -1,6 +1,6 @@
 [package]
 name = "gpui-maps"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "A GPU vector-map engine for GPUI: MVT/PMTiles/MBTiles tiles, MapLibre-style JSON styling, globe, 3D buildings and data overlays."
 repository = "https://github.com/swatmobility/gpui-maps"
@@ -190,11 +190,9 @@ anyhow = "1"
 geo-types = "0.7"
 glyphon = "0.12"
 lru = "0.18"
-reqwest = { version = "0.12", features = ["rustls-tls", "gzip"] }
 async-trait = "0.1"
 # `tile_source::wms` reads GetCapabilities. Already in the graph (usvg).
 roxmltree = "0.21"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 # `http-async` is what lets an archive be read where it lies, over HTTP range
 # requests, instead of having to be downloaded first -- see
 # `tile_source::pmtiles`. It brings its own reqwest (0.13; ours is 0.12), so
@@ -223,13 +221,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 # consumer's machine, with `UnsupportedCompression`. gzip is what every
 # writer in practice emits, but that is a statement about today's tools, and
 # the wrong way to be wrong about it is expensive.
-pmtiles = { version = "0.23", default-features = false, features = [
-    "mmap-async-tokio",
-    "http-async",
-    "reqwest-rustls",
-    "brotli",
-    "zstd",
-] }
 bytes = "1"
 glam = { version = "0.33", features = ["bytemuck", "f64"] }
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -331,6 +322,15 @@ arrow-ipc = { version = "60", optional = true }
 # size a writer may have used), and an MBTiles reader that fails on a real
 # file costs more than the C. Not reachable on wasm32 (see the feature).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", features = ["rustls-tls", "gzip"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+pmtiles = { version = "0.23", default-features = false, features = [
+    "mmap-async-tokio",
+    "http-async",
+    "reqwest-rustls",
+    "brotli",
+    "zstd",
+] }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 
 # Turn-by-turn voice: `src/speech.rs`'s one `AVSpeechSynthesizer`, shared
@@ -339,6 +339,37 @@ rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 # `cfg(target_os = "ios")`. `default-features = false`: the framework's
 # defaults switch on every audio-engine class. Same objc2 0.3 line the rest
 # of the graph uses.
+# The browser build of `MapView` (wasm32-unknown-unknown, inside a gpui web
+# app): tiles come over the browser's fetch (reqwest's wasm client), tasks run
+# on the page's event loop (wasm-bindgen-futures), and the clock is web-time,
+# as `std::time::Instant` panics there. tokio keeps only what compiles on
+# wasm: its sync primitives and the current-thread pieces.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# WebGL2 as well as WebGPU: a browser without WebGPU (or a headless one with
+# no GPU) still gets a map. Same version as above; features unify.
+wgpu = { version = "=30.0.1", features = ["webgl"] }
+# Ferrostar stamps locations with web-time's SystemTime in a browser, the type
+# `nav::time` names there.
+ferrostar = { version = "=0.57.0", default-features = false, features = ["std", "wasm_js"] }
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+wasm-bindgen-futures = "0.4"
+web-time = "1"
+# `getrandom` (ferrostar's rand 0.10, ahash, uuid) has no default source of
+# randomness on wasm32-unknown-unknown; these name the browser's
+# `crypto.getRandomValues` for each major version in the graph.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+# The engine's own browser fetch paths (`*/fetch_web.rs`, `timing`,
+# `render::solar`), the same set the web shell names. `wasm-bindgen` is
+# pinned to the CLI version, as there.
+wasm-bindgen = "=0.2.127"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Performance", "Request", "RequestInit", "RequestMode", "Response", "Headers", "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader", "console", "Worker", "WorkerOptions", "WorkerType", "MessageEvent", "Event", "Document", "Element", "Node", "HtmlElement", "HtmlCanvasElement", "CssStyleDeclaration", "DomRect"] }
+# `web_layer`: gpui's canvas, from the window's raw handle.
+raw-window-handle = "0.6"
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVSpeechSynthesis", "AVAudioSession", "AVAudioSessionTypes"] }
@@ -437,12 +468,18 @@ shapefile = { version = "0.7", default-features = false }
 # repository and not with anyone else's.
 gpui-agentic-http = { path = "gpui-agentic-http" }
 # The gallery's sidebar, title bar and theme (`examples/studio/` ONLY). Pinned
-# exactly: 0.9.1 is built on gpui-pre 0.3.12, the same gpui this crate links.
+# exactly: 0.10.0 is built on gpui-pre 0.3.12, the same gpui this crate links.
 # A downstream desktop app links this same pair with gpui-maps. Default features
 # are empty; never enable `webview`/`inspector` (they pull in lb-wry).
-gpui-component = "=0.9.1"
+gpui-component = "=0.10.0"
 # gpui-kit-assets is what 0.7 renamed gpui-component-assets to (kept in 0.8).
-gpui-kit-assets = "=0.9.1"
+gpui-kit-assets = "=0.10.0"
+# gpui-component's base layer, named directly for one item gpui-component
+# does not re-export: `LayoutDirection`. 0.10.0 lays a window out right to
+# left when the OS's first language is Arabic, Hebrew, Persian, Urdu...;
+# the Studio has no RTL language and lays its own chrome out by physical
+# edges, so it pins left-to-right before `gpui_component::init`.
+gpui-base = "=0.10.0"
 
 # `render::dots`' `the_dot_shader_is_valid_glsl_es_300` (Task 6 review
 # F-1): translates `shader.wgsl`'s dot entry points with the GLSL backend

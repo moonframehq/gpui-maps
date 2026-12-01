@@ -150,7 +150,7 @@ fn temp_name(file: &str) -> String {
 /// Runs `f` off the async runtime's workers (file reads, sha256 and a
 /// 3840x1920 JPEG decode are ~100-300 ms of blocking work).
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    tokio::task::spawn_blocking(f).await.ok()
+    crate::exec::spawn_blocking(f).await.ok()
 }
 
 /// The asset from the cache, else downloaded, verified and cached. `None`
@@ -161,11 +161,11 @@ pub async fn load_or_fetch(asset: &'static Asset) -> Option<EquirectImage> {
         return Some(image);
     }
     let fetched = async {
-        let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let builder = reqwest::Client::builder().user_agent(USER_AGENT);
+        // No request timeout on the browser's fetch.
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = builder.timeout(std::time::Duration::from_secs(120));
+        let client = builder.build().map_err(|e| e.to_string())?;
         let response = client
             .get(asset.url)
             .send()

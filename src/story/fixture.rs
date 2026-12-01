@@ -22,7 +22,9 @@ pub const FIXTURE_TILE: &[u8] = include_bytes!("../../benches/fixtures/singapore
 /// Serves the Singapore fixture for every tile id. Offline, deterministic.
 pub struct FixtureSource;
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl TileSource for FixtureSource {
     async fn fetch(&self, _tile: TileId) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(Some(FIXTURE_TILE.to_vec()))
@@ -76,7 +78,9 @@ impl FakeSource {
     }
 }
 
-#[async_trait::async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl TileSource for FakeSource {
     /// The fixture tile's credit: every tile it serves is [`FIXTURE_TILE`].
     fn attribution(&self) -> Option<&str> {

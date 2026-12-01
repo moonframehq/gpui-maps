@@ -5670,7 +5670,7 @@ mod tests {
             let time = |draws: &[crate::render::TileDraw<'_>]| {
                 let mut samples = Vec::new();
                 for frame in 0..35 {
-                    let start = std::time::Instant::now();
+                    let start = crate::exec::Instant::now();
                     let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
                     pipeline.render_with_space_and_raster(
                         &mut encoder,
@@ -6164,3 +6164,21 @@ mod circle_pitch_tests;
 
 #[cfg(test)]
 mod plain_fill_tests;
+
+/// The shipped label faces (spec §5.5), `font_fallback::SHIPPED_FONTS`
+/// (the browser shell's list and order), default family `Noto Sans`.
+/// Every machine shapes the same glyphs from these.
+#[must_use]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn shipped_label_fonts() -> LabelFonts {
+    let files: Vec<Vec<u8>> = crate::font_fallback::SHIPPED_FONTS.iter().map(|f| f.to_vec()).collect();
+    (files.into(), "Noto Sans".to_string())
+}
+
+/// In a browser the faces are not compiled into the module (they would add
+/// megabytes to every page): story captures shape with the default face.
+#[must_use]
+#[cfg(target_arch = "wasm32")]
+pub fn shipped_label_fonts() -> LabelFonts {
+    (Vec::new().into(), "Noto Sans".to_string())
+}

@@ -354,7 +354,7 @@ mod tests {
         sprite_sheet_in(&cache, base, false, None, &counting).unwrap();
         assert_eq!(calls.get(), 1, "a fresh cached sheet is not fetched again");
 
-        let old = std::time::SystemTime::now() - SPRITE_CACHE_MAX_AGE - std::time::Duration::from_secs(60);
+        let old = crate::exec::SystemTime::now() - SPRITE_CACHE_MAX_AGE - std::time::Duration::from_secs(60);
         std::fs::File::options().write(true).open(cache.join(CURRENT)).unwrap().set_modified(old).unwrap();
         let never = |_: &str| -> anyhow::Result<(Vec<u8>, Vec<u8>)> { panic!("offline fetched") };
         sprite_sheet_in(&cache, base, true, None, &never).unwrap();
@@ -385,7 +385,7 @@ mod tests {
         let base = "https://h.example/s";
         let first = sprite_sheet_in(&cache, base, false, None, &|_: &str| Ok(sheet_of([255, 0, 0, 255]))).unwrap();
         // A refresh (stale) brings a different sheet.
-        let old = std::time::SystemTime::now() - SPRITE_CACHE_MAX_AGE - std::time::Duration::from_secs(60);
+        let old = crate::exec::SystemTime::now() - SPRITE_CACHE_MAX_AGE - std::time::Duration::from_secs(60);
         std::fs::File::options().write(true).open(cache.join(CURRENT)).unwrap().set_modified(old).unwrap();
         let second = sprite_sheet_in(&cache, base, false, None, &|_: &str| Ok(sheet_of([0, 0, 255, 255]))).unwrap();
         assert_ne!(first.info.sha256, second.info.sha256);

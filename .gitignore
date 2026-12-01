@@ -46,3 +46,5 @@ tools/census-pack/target/
 
 # macOS Finder metadata.
 .DS_Store
+/web-bake-worker/dist
+/web-bake-worker/target

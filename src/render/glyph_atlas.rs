@@ -510,10 +510,16 @@ impl GlyphAtlas {
     /// than the whole allowance.
     pub(crate) fn admits(&mut self, keys: impl Iterator<Item = GlyphKey>) -> bool {
         let Some(budget) = self.raster_budget else { return true };
+        // Nothing rastered yet this frame admits any label, so the glyphs
+        // are not looked up at all: on a pan with every glyph resident,
+        // that is every line label of every frame.
+        if self.rastered_this_frame.is_zero() {
+            return true;
+        }
         let mut missing = keys.filter(|k| !self.rects.contains_key(k)).collect::<Vec<_>>();
         missing.sort_unstable();
         missing.dedup();
-        if missing.is_empty() || self.rastered_this_frame.is_zero() {
+        if missing.is_empty() {
             return true;
         }
         let estimate = self.glyph_cost * missing.len() as u32;

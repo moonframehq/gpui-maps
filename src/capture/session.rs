@@ -19,6 +19,25 @@ pub(crate) struct FontState {
     /// rastered from: a `GlyphKey` names a face by its id in THIS
     /// `system`'s database, so new faces must start a new atlas.
     pub(crate) glyphs: LineGlyphs,
+    /// glyphon's label text state, kept across frames with the faces its
+    /// glyphs were rastered from (a glyphon key names a face by its id in
+    /// THIS `system`). A fresh atlas each frame grew from 256 px and, at
+    /// every growth, rastered again every glyph it held; at 4K with the
+    /// one-pass halo that was about 3 ms a frame. Where a glyph sits in the
+    /// atlas does not change a drawn pixel (glyphon samples whole texels
+    /// at the glyph's own rectangle), so a frame draws what a fresh
+    /// session draws. Trimmed after every frame, so glyphs the frame did
+    /// not draw are the first evicted.
+    pub(crate) text: Option<LabelText>,
+}
+
+/// The glyphon state [`FontState::text`] keeps between frames.
+pub(crate) struct LabelText {
+    cache: glyphon::Cache,
+    viewport: glyphon::Viewport,
+    atlas: glyphon::TextAtlas,
+    renderer: glyphon::TextRenderer,
+    swash: glyphon::SwashCache,
 }
 
 /// What `CaptureRequest::line_labels` draws with: the `GlyphSink` pair
@@ -324,7 +343,7 @@ impl CaptureSession {
 
     /// [`read_back`], recording the frame's [`StageTimes`].
     fn read_back_timed(&mut self, frame: InFlight) -> anyhow::Result<Capture> {
-        let started = std::time::Instant::now();
+        let started = crate::exec::Instant::now();
         let mut times = frame.times;
         let capture = read_back(&self.ctx, self.device_errors.as_ref(), frame)?;
         times.readback_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -478,7 +497,7 @@ pub(crate) fn fonts_for<'a>(
                 )
             }
         };
-        *fonts = Some(FontState { key: label_fonts.clone(), system, shapes, glyphs: LineGlyphs::new() });
+        *fonts = Some(FontState { key: label_fonts.clone(), system, shapes, glyphs: LineGlyphs::new(), text: None });
     }
     fonts.as_mut().expect("just set")
 }
@@ -542,7 +561,7 @@ pub(crate) async fn encode_frame(
     } else {
         &resolved
     };
-    let frame_started = std::time::Instant::now();
+    let frame_started = crate::exec::Instant::now();
     let glyph_atlas_max_height = session.glyph_atlas_max_height;
     let CaptureSession { ctx, pipeline, format, fonts, nav_system, shape_cache_caps, mesh_cache, story_overlays, altitude: altitude_pipeline, atmosphere_gpu, sky_gpu, stars_gpu, look_gpu, device_errors, chrome, icons, icon_pipeline, story_arrowheads, story_markers, .. } = session;
     let (ctx, pipeline, format): (&GpuContext, &TilePipeline, wgpu::TextureFormat) = (ctx, pipeline, *format);
@@ -866,7 +885,7 @@ pub(crate) async fn encode_frame(
         ring_held.retain(|(tile, _)| kept.contains(tile));
     }
 
-    let baked_at = std::time::Instant::now();
+    let baked_at = crate::exec::Instant::now();
     let color_texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("capture-color"),
         size: wgpu::Extent3d {
@@ -1399,7 +1418,7 @@ pub(crate) async fn encode_frame(
     // mark's artwork size is the vendored PNG's (both variants share it),
     // as `paint` lays it out.
     let reshapes_before = fonts.as_ref().map_or(0, |f| f.shapes.reshape_count);
-    let pre_layout_started = std::time::Instant::now();
+    let pre_layout_started = crate::exec::Instant::now();
     let chrome_layout = super::chrome::wanted(request).then(|| {
         let font_state = fonts_for(fonts, &request.label_fonts);
         // The credit pill's tone against what is behind the corner, as
@@ -1427,7 +1446,7 @@ pub(crate) async fn encode_frame(
     let story_label_warnings = story_marks.warnings.clone();
     let labels = (basemap_labels || request.overlay_labels.is_some() || has_story_labels)
         .then(|| {
-            let FontState { system: font_system, shapes: shape_cache, glyphs: line_glyphs, .. } =
+            let FontState { system: font_system, shapes: shape_cache, glyphs: line_glyphs, text: label_text, .. } =
                 fonts_for(fonts, &request.label_fonts);
             // Overlay extrusion layers join the same occlusion on a flat
             // frame (`ExtrusionStyle::occlude_labels`), as on the map.
@@ -1571,7 +1590,7 @@ pub(crate) async fn encode_frame(
                 }
                 if let Some(run) = symbol.glyphs {
                     #[cfg(test)]
-                    session.last_line_label_texts.push(run.text.clone());
+                    session.last_line_label_texts.push(run.text.to_string());
                     glyph_instances.extend(run.quads);
                 }
             }
@@ -1605,49 +1624,57 @@ pub(crate) async fn encode_frame(
                 return None;
             }
 
-            let glyphon_cache = glyphon::Cache::new(&ctx.device);
-            let mut viewport = glyphon::Viewport::new(&ctx.device, &glyphon_cache);
-            // `ColorMode::Web`, the mode `MapView` builds its atlas with --
-            // see the comment there. A capture that composited its glyphs
-            // in a different colour space from production would be a frame
-            // nobody draws.
-            let mut atlas = glyphon::TextAtlas::with_color_mode(
-                &ctx.device,
-                &ctx.queue,
-                &glyphon_cache,
-                format,
-                glyphon::ColorMode::Web,
-            );
-            let mut renderer = glyphon::TextRenderer::new(
-                &mut atlas,
-                &ctx.device,
-                wgpu::MultisampleState::default(),
-                None,
-            );
-            let mut swash = glyphon::SwashCache::new();
+            let LabelText { cache: glyphon_cache, mut viewport, mut atlas, mut renderer, mut swash } =
+                label_text.take().unwrap_or_else(|| {
+                    let cache = glyphon::Cache::new(&ctx.device);
+                    let viewport = glyphon::Viewport::new(&ctx.device, &cache);
+                    // `ColorMode::Web`, the mode `MapView` builds its atlas
+                    // with -- see the comment there. A capture that
+                    // composited its glyphs in a different colour space
+                    // from production would be a frame nobody draws.
+                    let mut atlas = glyphon::TextAtlas::with_color_mode(
+                        &ctx.device,
+                        &ctx.queue,
+                        &cache,
+                        format,
+                        glyphon::ColorMode::Web,
+                    );
+                    let renderer = glyphon::TextRenderer::new(
+                        &mut atlas,
+                        &ctx.device,
+                        wgpu::MultisampleState::default(),
+                        None,
+                    );
+                    LabelText { cache, viewport, atlas, renderer, swash: glyphon::SwashCache::new() }
+                });
             viewport.update(
                 &ctx.queue,
                 glyphon::Resolution { width: request.width, height: request.height },
             );
-            let areas = crate::symbol_pass::text_areas(
+            let placed = symbol_text.len();
+            let prepared = crate::symbol_pass::prepare_label_text(
+                &mut renderer,
+                &ctx.device,
+                &ctx.queue,
+                font_system,
+                &mut atlas,
+                &viewport,
+                &mut swash,
                 &symbol_text,
                 shape_cache,
                 request.width as f32,
                 request.height as f32,
+                &|| glyphon::TextAtlas::with_color_mode(&ctx.device, &ctx.queue, &glyphon_cache, format, glyphon::ColorMode::Web),
+                None,
+                // A capture is one frame: every halo, now.
+                None,
             );
-            let placed = symbol_text.len();
-            renderer
-                .prepare(
-                    &ctx.device,
-                    &ctx.queue,
-                    font_system,
-                    &mut atlas,
-                    &viewport,
-                    areas,
-                    &mut swash,
-                )
-                .ok()?;
-            Some((glyphon_cache, viewport, atlas, renderer, placed))
+            if prepared.is_err() {
+                // A failed prepare may leave the atlas half-filled: the
+                // next frame starts from a new one.
+                return None;
+            }
+            Some((LabelText { cache: glyphon_cache, viewport, atlas, renderer, swash }, placed))
         })
         .flatten();
 
@@ -1874,8 +1901,17 @@ pub(crate) async fn encode_frame(
         }
         // A render error here loses the text and keeps the frame, which is
         // the same trade `paint` makes.
-        if let Some((_cache, viewport, atlas, renderer, _)) = labels.as_ref() {
-            let _ = renderer.render(atlas, viewport, &mut pass);
+        if let Some((text, _)) = labels.as_ref() {
+            let _ = text.renderer.render(&text.atlas, &text.viewport, &mut pass);
+        }
+    }
+    // The label text state goes back to the faces it was rastered from,
+    // trimmed so the next frame evicts what this one did not draw first.
+    let labels_drawn = labels.as_ref().map_or(0, |(_, placed)| *placed);
+    if let Some((mut text, _)) = labels {
+        text.atlas.trim();
+        if let Some(state) = fonts.as_mut().filter(|f| f.key == request.label_fonts) {
+            state.text = Some(text);
         }
     }
     // The overlay above the labels, when asked: its own pass, after them
@@ -1927,7 +1963,7 @@ pub(crate) async fn encode_frame(
     // The story burn-in (`capture::chrome`, spec §5.4): captions, the
     // credit and the SWAT mark, over everything. A request that names none
     // of them builds nothing and draws nothing (the golden frames).
-    let burn_in_started = std::time::Instant::now();
+    let burn_in_started = crate::exec::Instant::now();
     let mut layout_warnings = Vec::new();
     if let Some(chrome_layout) = chrome_layout {
         // The mark's artwork against what is BEHIND it, through the one
@@ -2036,7 +2072,7 @@ pub(crate) async fn encode_frame(
             triangles,
             transition,
             raster_tiles_drawn: raster_draws.len(),
-            labels_drawn: labels.as_ref().map_or(0, |(.., placed)| *placed),
+            labels_drawn,
             label_occlusion: label_occlusion_stats,
             mask_ring_tiles: ring_held.len(),
             donuts_drawn: donut_instances.len(),

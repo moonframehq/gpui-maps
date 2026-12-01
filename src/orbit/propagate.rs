@@ -617,7 +617,7 @@ mod tests {
         let c = crate::orbit::catalog::Catalog::build(recs.clone(), &crate::orbit::synthetic::synthetic_membership(&recs));
         let mut runs = Vec::new();
         for _ in 0..5 {
-            let t0 = std::time::Instant::now();
+            let t0 = crate::exec::Instant::now();
             let mut sink = 0.0;
             let mut ok = 0usize;
             for step in 0..100 {
@@ -656,7 +656,7 @@ mod tests {
         let ns = |set: &[&SatObject], t0: f64| {
             let mut runs = Vec::new();
             for _ in 0..3 {
-                let start = std::time::Instant::now();
+                let start = crate::exec::Instant::now();
                 let (mut sink, mut ok) = (0.0, 0usize);
                 for step in 0..20 {
                     let t = t0 + f64::from(step) * 60.0;

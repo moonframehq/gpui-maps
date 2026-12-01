@@ -280,3 +280,47 @@ fn the_web_and_ios_shells_include_every_pure_story_module() {
         }
     }
 }
+
+/// `MapView` itself runs in the browser (since 0.9.0): the whole engine
+/// crate is compiled for wasm32, not only the files `web/src/lib.rs`
+/// includes, and hosts there enable `probe` too (a fleet-planning web app does). A
+/// probe timer spelled `std::time::Instant::now()` in `map_view.rs` aborted
+/// that page on its first frame. So no engine source names `std`'s clock
+/// at all, outside the files that gate it to native on purpose.
+#[test]
+fn no_engine_source_names_the_std_clock() {
+    // Each gates its use to native, or is the clock itself.
+    const NATIVE_ONLY: [&str; 5] = [
+        "src/timing.rs",
+        "src/exec.rs",
+        "src/nav/time.rs",
+        "src/tile_source/disk_cache.rs",
+        "src/capture/golden_tests.rs",
+    ];
+    let root = repo_root();
+    let mut files = BTreeSet::new();
+    collect_rs_files(&root.join("src"), &mut files);
+    assert!(files.len() > 100, "found only {} engine files", files.len());
+    let mut offenders: Vec<String> = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&root).expect("under the root").to_string_lossy().replace('\\', "/");
+        if NATIVE_ONLY.contains(&rel.as_str()) || ALLOWED.contains(&rel.as_str()) {
+            continue;
+        }
+        for (number, line) in read(&path).lines().enumerate() {
+            let code = code_on(line);
+            let names = code.contains("std::time::Instant")
+                || code.contains("std::time::SystemTime")
+                || (code.contains("std::time::{") && (code.contains("Instant") || code.contains("SystemTime")));
+            if names {
+                offenders.push(format!("  {rel}:{}  {}", number + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these lines name `std`'s clock in an engine file `MapView` compiles for the browser, \
+         where it aborts the page. Use `crate::timing::Instant`.\n\n{}\n",
+        offenders.join("\n")
+    );
+}
