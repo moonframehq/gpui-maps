@@ -35,6 +35,11 @@ minor version may break the API (see `docs/versioning.md`).
   indices; a rebake that panicked or keeps failing no longer strands its
   tile or retries every frame; a halo-id starvation and a face-memo
   overflow in the label pass.
+  A source of many world-covering polygons (`[-180,-90]..[180,90]`) no
+  longer exhausts memory (in the browser, an abort with `capacity
+  overflow`): a fill triangle over more than 128 x 128 subdivision cells
+  is split on a coarser grid, and one bake stops splitting after about
+  46 MB of added vertices; the rest is drawn unsplit.
 - `MapView::screen_point(lon, lat)`: where a place is drawn, on the globe
   or the flat map, for anchoring a popup to it; `None` when it is hidden or
   off the view.

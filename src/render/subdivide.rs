@@ -296,6 +296,36 @@ impl Subdivision {
 /// pins that it is passed through and not dropped.
 const MAX_CELLS_PER_PRIMITIVE: i64 = 4;
 
+/// The most grid cells one triangle is split into. Past it the triangle is
+/// split on a coarser grid: the cell doubles until the triangle's bounding
+/// box holds at most this many cells. A power-of-two multiple keeps every
+/// coarse grid line on a fine one.
+///
+/// Why a CELL budget and not only [`MAX_CELLS_PER_PRIMITIVE`]'s per-axis one:
+/// a world-covering overlay polygon (`[-180,-90]..[180,90]`, which some
+/// hosts store as a default area) is about 1,024 cells on each axis of
+/// [`Subdivision::OVERLAY`]'s grid, inside the per-axis gate, and about a
+/// million cells in area: a million 88-byte vertices for one polygon. A
+/// hundred of them in one source passed wasm32's `isize::MAX` allocation
+/// limit and aborted the page (`capacity overflow` in `emit_fan`).
+///
+/// 128 x 128: a tile triangle inside its tile spans at most 64 x 64 cells
+/// (z0, granularity 64) plus its buffer, so tiles split exactly as before.
+/// A world polygon's edge lands on a grid line, so its 1,025 cells per axis
+/// halve to 65, not 129: it is split 64 x 64, about 4,200 added vertices,
+/// and still bends on the globe in steps of 360 / 64 = 5.6 degrees.
+const MAX_CELLS_PER_TRIANGLE: i64 = 128 * 128;
+
+/// The most vertices the fill split adds in one tessellation call (one
+/// tile, or one overlay bake), all ops together. Past it, fill triangles
+/// pass through unsplit instead of growing the mesh without bound: exact on
+/// the Mercator map; on the globe a chord, and a triangle as wide as the
+/// world may collapse there (its corners share the antimeridian). 46 MB of
+/// 88-byte vertices. A dense z5 basemap tile adds under 2,000 (see
+/// `subdivide_fill_span`), so no tile comes near it; one world polygon adds
+/// about 4,200 under [`MAX_CELLS_PER_TRIANGLE`], so about 125 of them fit.
+const MAX_SPLIT_VERTICES_PER_CALL: usize = 1 << 19;
+
 /// One cell of [`Subdivision::OVERLAY`]'s grid, in overlay lyon units
 /// (local grid units at `OVERLAY_COORD_SCALE` = 1): 1/1024 of the world.
 pub const OVERLAY_CELL_LYON_UNITS: f64 =
@@ -381,6 +411,9 @@ pub(crate) struct SubdivideScratch {
     swap: Vec<Point>,
     /// A polyline with grid crossings inserted, for [`subdivide_line`].
     line: Vec<Point>,
+    /// Vertices the fill split has added so far in this tessellation call,
+    /// against [`MAX_SPLIT_VERTICES_PER_CALL`]. Not cleared per op.
+    split_vertices: usize,
 }
 
 impl SubdivideScratch {
@@ -626,6 +659,23 @@ pub(crate) fn subdivide_fill_span<V: SubdivVertex>(
             scratch.output.extend_from_slice(triangle);
             continue;
         }
+        // A call past `MAX_SPLIT_VERTICES_PER_CALL` splits nothing more, and
+        // a triangle over more than `MAX_CELLS_PER_TRIANGLE` cells is split
+        // on a coarser grid. See both constants.
+        if scratch.split_vertices >= MAX_SPLIT_VERTICES_PER_CALL {
+            scratch.output.extend_from_slice(triangle);
+            continue;
+        }
+        let vertices_before = buffers.vertices.len();
+        let mut cell = cell_size;
+        let (mut row_first, mut row_last, mut col_first, mut col_last) = (row_first, row_last, col_first, col_last);
+        while (row_last - row_first + 1) * (col_last - col_first + 1) > MAX_CELLS_PER_TRIANGLE {
+            cell *= 2.0;
+            let coarse = |v: f32| (v / cell).floor() as i64;
+            (row_first, row_last, col_first, col_last) = (coarse(min_y), coarse(max_y), coarse(min_x), coarse(max_x));
+        }
+        let cell_of = |v: f32| (v / cell).floor() as i64;
+        let cell_size = cell;
         // The op's own paint, carried onto every vertex the split creates.
         // Every vertex lyon's fill tessellator emits for one op is identical
         // but for its position (`FillCtor::new_vertex` writes the op's two
@@ -666,6 +716,7 @@ pub(crate) fn subdivide_fill_span<V: SubdivVertex>(
                 emit_fan(buffers, &scratch.cell, &template, &mut scratch.dedupe, &mut scratch.output);
             }
         }
+        scratch.split_vertices += buffers.vertices.len() - vertices_before;
     }
 
     buffers.indices.truncate(index_start);
@@ -1638,6 +1689,68 @@ mod tests {
         subdivide_line(&mut points, subdivision, EXTENT, COORD_SCALE, &mut scratch);
         assert_eq!(points.len(), 2, "a runaway segment must come through unsplit");
         assert!(bound <= 256, "the estimate must be capped too, got {bound}");
+    }
+
+    /// Two hundred world-covering overlay polygons in one bake (hosts that
+    /// store `[-180,-90]..[180,90]` as a default area): each would have been
+    /// about a million cells on the overlay grid, and together they aborted
+    /// a wasm page with `capacity overflow`. Now each is split on a coarser
+    /// grid, the call stops splitting past its vertex budget, and every
+    /// polygon is still drawn whole.
+    #[test]
+    fn world_covering_overlay_polygons_split_within_a_budget() {
+        let world = (OVERLAY_CELL_LYON_UNITS * 1024.0) as f32;
+        let mut scratch = SubdivideScratch::default();
+        let mut buffers: VertexBuffers<Vertex, u32> = VertexBuffers::new();
+        let mut first_rect_vertices = 0;
+        let mut last_rect_added = usize::MAX;
+        for polygon in 0..200 {
+            let (vertex_start, index_start) = (buffers.vertices.len(), buffers.indices.len());
+            for (x, y) in [(0.0, 0.0), (world, 0.0), (world, world), (0.0, world)] {
+                buffers.vertices.push(fill_vertex(x, y));
+            }
+            let base = vertex_start as u32;
+            buffers.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            subdivide_fill(
+                &mut buffers,
+                vertex_start,
+                index_start,
+                Subdivision::OVERLAY,
+                OVERLAY_SUBDIVISION_EXTENT,
+                1.0,
+                &mut scratch,
+            );
+            let op_area: f64 = buffers.indices[index_start..]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|t| {
+                    let p = |i: u32| {
+                        let v = buffers.vertices[i as usize].position;
+                        (f64::from(v[0]), f64::from(v[1]))
+                    };
+                    let ((ax, ay), (bx, by), (cx, cy)) = (p(t[0]), p(t[1]), p(t[2]));
+                    ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).abs() / 2.0
+                })
+                .sum();
+            let covered = op_area / (f64::from(world) * f64::from(world));
+            assert!((covered - 1.0).abs() < 1e-3, "polygon {polygon} covers {covered} of itself");
+            if polygon == 0 {
+                first_rect_vertices = buffers.vertices.len();
+            }
+            last_rect_added = buffers.vertices.len() - vertex_start - 4;
+        }
+        assert!(first_rect_vertices > 4, "the first world polygon must still be split, so it bends on the globe");
+        assert!(
+            first_rect_vertices <= 4 + 2 * (MAX_CELLS_PER_TRIANGLE as usize + 130),
+            "one world polygon added {first_rect_vertices} vertices, past the per-triangle budget"
+        );
+        assert_eq!(last_rect_added, 0, "past the per-call budget a polygon must come through unsplit");
+        assert!(
+            buffers.vertices.len() <= 200 * 4 + MAX_SPLIT_VERTICES_PER_CALL + 2 * MAX_CELLS_PER_TRIANGLE as usize,
+            "{} vertices for 200 polygons: the per-call budget did not hold",
+            buffers.vertices.len()
+        );
     }
 
     /// A vertical and a horizontal line, which are the two cases

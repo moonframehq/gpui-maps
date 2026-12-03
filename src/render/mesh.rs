@@ -2472,6 +2472,9 @@ pub(crate) fn tessellate_overlay_plan_lod(
 /// and subdivision works per op), so a paint-only update of a released
 /// overlay mesh re-derives exactly the vertices
 /// [`tessellate_overlay_plan_reusing`] baked, outline colour included.
+/// One exception: an op the bake left unsplit because its call ran past
+/// `subdivide`'s per-call vertex budget is split here, on a fresh budget.
+/// `map_view::rederive_op_vertices` sees the length differ and rebakes.
 pub(crate) fn tessellate_overlay_op_vertices(
     op: &PaintOp,
     outline: Option<Rgba>,

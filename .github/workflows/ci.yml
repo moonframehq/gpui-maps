@@ -85,7 +85,8 @@ jobs:
       - run: bash scripts/clippy.sh --all
 
   wasm:
-    runs-on: macos-15
+    # A cargo check for wasm32: no macOS SDK needed, and macOS runners queue.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -109,7 +110,8 @@ jobs:
       - run: bash scripts/check-ios.sh
 
   cargo-deny:
-    runs-on: macos-15
+    # Reads the lock files only; any runner will do.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         manifest: [Cargo.toml, swat-maps-doc/Cargo.toml, swat-maps-dash/Cargo.toml]
