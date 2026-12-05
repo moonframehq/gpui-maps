@@ -1,6 +1,6 @@
 [package]
 name = "gpui-maps"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 description = "A GPU vector-map engine for GPUI: MVT/PMTiles/MBTiles tiles, MapLibre-style JSON styling, globe, 3D buildings and data overlays."
 repository = "https://github.com/swatmobility/gpui-maps"
@@ -35,6 +35,10 @@ include = [
 ]
 license = "MIT OR Apache-2.0"
 
+[package.metadata.docs.rs]
+# Document the opt-in editor (`gpui_maps::draw`) beside the default API.
+features = ["draw"]
+
 [features]
 default = ["sprite_http_fetch", "mbtiles", "geoparquet"]
 # Whether `sprite::fetch_sprite_atlas`/`fetch_bytes` (the `reqwest`-based
@@ -56,6 +60,12 @@ default = ["sprite_http_fetch", "mbtiles", "geoparquet"]
 # (`ios/Cargo.toml`, `web/Cargo.toml`) so a `cfg(feature = "...")` never
 # names an undeclared feature.
 sprite_http_fetch = []
+# `gpui_maps::draw`: the Mapbox GL Draw analogue (draw and edit points,
+# lines, polygons with holes and their Multi* forms; `MapDraw`). Off by
+# default: a host that edits shapes turns it on. The engine hooks it uses
+# (`set_source_immediate`, `MapPointerEvent`, `FeatureDragEvent`) are always
+# compiled.
+draw = []
 # `tile_source::cog`'s reads through `ureq` (`cog/fetch_ureq.rs`) instead of
 # `reqwest` + tokio: the iOS crate's backend. Declared here and in `web/` only
 # so the `cfg` names a known feature; this crate leaves it off (it has no
@@ -393,6 +403,11 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", features = ["std", "NSView", "NSColor", "NSEvent", "NSWindow", "NSResponder", "NSGraphicsContext", "NSScreen", "NSApplication", "objc2-quartz-core", "objc2-core-graphics"] }
 objc2-quartz-core = { version = "0.3.2", features = ["std", "CALayer", "CAMetalLayer", "CATransaction", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes"] }
+
+[[example]]
+# The map editor (`gpui_maps::draw`), opt-in like the module.
+name = "draw_editor"
+required-features = ["draw"]
 
 [[example]]
 name = "smoke"

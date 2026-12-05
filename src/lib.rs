@@ -31,6 +31,10 @@ pub mod geo;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod image_cache;
 pub mod map_view;
+/// Drawing and editing points, lines and polygons on the map (Mapbox GL
+/// Draw): `draw::MapDraw`.
+#[cfg(feature = "draw")]
+pub mod draw;
 /// Off macOS, and on it with `MapView::set_present_in_scene`: the map's
 /// frames shown as images in gpui's scene.
 pub(crate) mod offscreen_presenter;

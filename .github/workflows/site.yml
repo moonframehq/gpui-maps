@@ -9,7 +9,7 @@ name: Site
 on:
   push:
     branches: [master]
-    paths: ["site/**", "web/**", "src/**", "assets/**", "Cargo.lock", ".github/workflows/site.yml"]
+    paths: ["site/**", "web/**", "src/**", "assets/**", "Cargo.lock", "CHANGELOG.md", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:
@@ -60,6 +60,8 @@ jobs:
           mkdir -p _site
           cp -R site/. _site/
           cp -R web/dist _site/demo
+          # The Changelog page (site/changelog.html) renders this file.
+          cp CHANGELOG.md _site/CHANGELOG.md
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

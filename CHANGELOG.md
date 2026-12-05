@@ -9,6 +9,75 @@ All notable changes to SWAT Maps for GPUI are recorded here. The crates
 follow [Semantic Versioning](https://semver.org); while they are on `0.x`, a
 minor version may break the API (see `docs/versioning.md`).
 
+## 0.9.1
+
+Draggable features, and a full Mapbox GL Draw analogue for drawing and
+editing geofences and routes (`gpui_maps::draw`, the opt-in cargo feature
+`draw`). Every change adds API; nothing in 0.9.0 changed.
+
+- **Draggable features.** `MapView::set_source_draggable(name, true)` lets
+  the user drag that source's features (an origin or destination pin, a
+  waypoint). A press on one no longer pans the map; past the click
+  tolerance the map emits `FeatureDragEvent::DragStart`, then `Drag` on
+  every move and `DragEnd` on release, each with the `lon_lat` the feature would
+  sit at (a Point keeps where it was grabbed). The host moves the feature
+  itself. The cursor is an open hand over a draggable feature and a closed
+  one while dragging. `FeatureDragEvent` is a new event type beside
+  `FeatureEvent`, so existing hosts are unaffected.
+- **Drawing and editing (`gpui_maps::draw`, cargo feature `draw`).**
+  `MapDraw` draws and edits points, lines and polygons on a `MapView`, as
+  Mapbox GL Draw does: draw modes with a line to the cursor, finish on
+  double-click, Enter or the closing vertex; select a shape to move it,
+  drag its vertices, add one at a midpoint, delete a vertex or the shape.
+  It edits every GeoJSON geometry but a GeometryCollection: polygons keep
+  their holes, and MultiPoint, MultiLineString and MultiPolygon load and
+  edit (lines and rings vertex by vertex, by `CoordPath`; a MultiPoint
+  moves whole). It emits `DrawEvent` (`Create`,
+  `Update`, `Delete`, `SelectionChange`, `ModeChange`) and reads and writes
+  GeoJSON. Off by default: `features = ["draw"]`.
+- **Draw: GL Draw's select modes and events.** `DrawMode::SimpleSelect`
+  (Shift+click to add or remove, Shift+drag box select, drag to move the
+  whole selection) and `DrawMode::DirectSelect` (several vertices selected
+  and dragged together). `trash`, `delete`, `delete_all`, `combine`,
+  `uncombine`, `select`, `direct_select`, `selected`, `selected_points`.
+  Events: `Update { features, action }` (`Move` or `ChangeCoordinates`),
+  `Delete(Vec)`, `Combine`, `Uncombine`, `SelectionChange { features,
+  points }`, `Actionable`.
+- **Draw: the rest of GL Draw's API and its options.** `continue_line`
+  (extend a line from either end), `add` (Feature, FeatureCollection or
+  geometry), `get`, `set` (replace the collection), `set_feature_property`,
+  `feature_ids_at` (with `click_buffer`), and `DrawOptions` via
+  `MapDraw::with_options` (`keybindings`, `box_select`, `click_buffer`,
+  `default_mode`, `suppress_api_events`).
+- **Draw: static and custom modes.** `DrawMode::Static` draws and edits
+  nothing. `MapDraw::add_mode` registers a `draw::CustomMode` (GL Draw's
+  `modes`: `on_setup`, `on_stop`, `on_click`, `on_double_click`,
+  `on_pointer_move`, `on_key`, `on_trash`, `display`, `cursor`), which acts
+  through a `ModeApi` (add, delete, fresh ids, mode switch, events) and
+  draws its own `DisplayFeature`s; a click on one is
+  `DrawTarget::Custom`.
+- **Draw: controls and styles.** `draw::DrawControls`, GL Draw's control
+  bar as a gpui view, with vector icons drawn in code (no image assets;
+  `ControlsOptions::labels` adds the names) for Line, Polygon, Point,
+  Delete, Combine, Uncombine (
+  the active tool highlighted, actions greyed out by `Actionable`;
+  `ControlsOptions` picks the buttons and a row or column). Over the map
+  on macOS it needs `MapView::set_chrome_above_map(true)`.
+  `draw::DrawStyle` in `DrawOptions::style` sets colours, widths and
+  radii; `user_properties` lets an unselected feature's own paint
+  properties colour it (GL Draw's `userProperties`).
+- `MapView::screen_point_unclipped`: `screen_point` without the viewport
+  test, for hit-testing a shape whose vertices are partly off-screen.
+- `MapView::set_box_select`: a Shift+drag emits `MapPointerEvent::Box`
+  instead of tilting; `MapPointerEvent::Click` and `DoubleClick` carry
+  `shift`.
+- `MapView::set_source_immediate`: a small source bakes inside the push,
+  so it draws and hit-tests in the next frame (edit handles, a pin being
+  dragged).
+- `MapPointerEvent` (`Click`, `DoubleClick`, `Move`) anywhere on the map,
+  on with `MapView::set_pointer_events`; `set_double_click_zoom`;
+  `set_map_cursor`.
+
 ## 0.9.0
 
 `MapView` in the browser, and a faster engine on every platform.

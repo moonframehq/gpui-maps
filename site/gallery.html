@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>Gallery: gpui-maps</title>
+<meta name="description" content="Maps and simulations made with gpui-maps. The first row runs live in your browser as WebAssembly, on your GPU. The rest are in SWAT Studio, the free desktop app built on the same engine.">
+<link rel="alternate" hreflang="en" href="https://gpui-maps.swatmobility.com/gallery.html">
+<link rel="alternate" hreflang="ja" href="https://gpui-maps.swatmobility.com/ja/gallery.html">
+<link rel="alternate" hreflang="x-default" href="https://gpui-maps.swatmobility.com/gallery.html">
+<script src="lang.js?v=15"></script>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=18">
+</head>
+<body class="page-gallery">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="flag-gb" viewBox="0 0 60 30"><clipPath id="flag-gb-t"><path d="M30,15h30v15zv15h-30zh-30v-15zv-15h30z"/></clipPath><path d="M0,0v30h60v-30z" fill="#012169"/><path d="M0,0L60,30M60,0L0,30" stroke="#fff" stroke-width="6"/><path d="M0,0L60,30M60,0L0,30" clip-path="url(#flag-gb-t)" stroke="#C8102E" stroke-width="4"/><path d="M30,0v30M0,15h60" stroke="#fff" stroke-width="10"/><path d="M30,0v30M0,15h60" stroke="#C8102E" stroke-width="6"/></symbol>
+  <symbol id="flag-jp" viewBox="0 0 30 20"><rect width="30" height="20" fill="#fff"/><circle cx="15" cy="10" r="6" fill="#BC002D"/></symbol>
+</svg>
+
+<header class="nav">
+  <div class="nav-in">
+    <a class="brand" href="./" aria-label="gpui-maps home">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="9.25" fill="none" stroke="currentColor" stroke-width="1.5"/><ellipse cx="12" cy="12" rx="4.2" ry="9.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12h18" stroke="currentColor" stroke-width="1.5"/></svg>
+      gpui-maps
+    </a>
+    <a class="by" href="https://www.swatmobility.com" aria-label="gpui-maps is by SWAT Mobility"><span>by</span><img src="img/swat@2x.png" width="68" height="14" alt=""></a>
+    <nav aria-label="Sections">
+      <a href="./#start">Get started</a>
+      <a href="./#try">Try it</a>
+      <a href="gallery.html" aria-current="page">Gallery</a>
+      <a href="./#features">Features</a>
+      <a href="./#agents">Agents</a>
+      <a href="./#platforms">Platforms</a>
+      <a href="./#studio">Studio</a>
+      <a href="./#support">Support</a>
+    </nav>
+    <a class="nav-gh" href="https://github.com/swatmobility/gpui-maps">GitHub</a>
+    <div class="lang">
+      <button class="lang-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="lang-menu" aria-label="Language: English">
+        <svg class="flag" aria-hidden="true"><use href="#flag-gb"/></svg>EN
+        <svg class="chev" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </button>
+      <ul class="lang-menu" id="lang-menu" hidden>
+        <li><a href="gallery.html" data-lang="en" hreflang="en" lang="en" aria-current="page"><svg class="flag" aria-hidden="true"><use href="#flag-gb"/></svg>English</a></li>
+        <li><a href="ja/gallery.html" data-lang="ja" hreflang="ja" lang="ja"><svg class="flag" aria-hidden="true"><use href="#flag-jp"/></svg>日本語</a></li>
+      </ul>
+    </div>
+  </div>
+</header>
+
+<main id="top" class="gallery">
+<div class="wrap">
+<h1 class="gal-h1">Gallery</h1>
+<p class="gal-lead">Maps and simulations made with gpui-maps. The first row runs live in your browser as WebAssembly, on your GPU. The rest are in SWAT Studio, the free desktop app built on the same engine.</p>
+<h2 class="gal-h2">Live in your browser</h2>
+<p class="gal-line">Each opens the web demo on its own page. It loads a 15&nbsp;MB WebAssembly module once.</p>
+<div class="gal-grid">
+      <a class="gal-card" href="demo/?site&amp;lon=108&amp;lat=14&amp;look=space&amp;look_time=1762462800&amp;imagery=https%3A%2F%2Ftiles.maps.eox.at%2Fwmts%2F1.0.0%2Fs2cloudless_3857%2Fdefault%2Fg%2F%7Bz%7D%2F%7By%7D%2F%7Bx%7D.jpg&amp;style=.%2Fliberty-style.json&amp;z=1.60">
+        <img src="img/play-globe.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">Live</span>
+        <span class="gal-body"><span class="gal-title">Globe</span><span class="gal-blurb">The whole planet, with clouds, night and stars, down to a single street. Drag to spin; pinch, or hold ⌘ or Ctrl and scroll, to zoom.</span><span class="gal-go">Open live →</span></span>
+      </a>
+      <a class="gal-card" href="demo/?site&amp;nav=sim&amp;route=singapore-bugis-marina-bay&amp;speed=2&amp;style=.%2Fliberty-style.json">
+        <img src="img/play-nav.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">Live</span>
+        <span class="gal-body"><span class="gal-title">Turn-by-turn</span><span class="gal-blurb">A simulated drive through Bugis, Singapore, on Ferrostar&#x27;s Rust core. Pause it, change the speed, or turn the voice on.</span><span class="gal-go">Open live →</span></span>
+      </a>
+      <a class="gal-card" href="demo/?site&amp;census=us_bg_2023&amp;style=.%2Fpositron-style.json">
+        <img src="img/play-census.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">Live</span>
+        <span class="gal-body"><span class="gal-title">US census</span><span class="gal-blurb">Median household income for every US block group (ACS 2023), with a histogram, an income filter and a chart for every state. Point at a block group for its numbers.</span><span class="gal-go">Open live →</span></span>
+      </a>
+      <a class="gal-card" href="demo/?site&amp;lon=-73.985&amp;lat=40.754&amp;z=15.6&amp;pitch=60&amp;bearing=29&amp;style=.%2Fliberty-style.json">
+        <img src="img/play-nyc.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">Live</span>
+        <span class="gal-body"><span class="gal-title">3D Manhattan</span><span class="gal-blurb">Midtown Manhattan&#x27;s buildings in 3D. Drag to pan; right-drag, Ctrl-drag or two fingers to tilt and turn.</span><span class="gal-go">Open live →</span></span>
+      </a>
+      <a class="gal-card" href="demo/?site&amp;lon=139.7005&amp;lat=35.6895&amp;z=16&amp;pitch=60&amp;bearing=-25&amp;style=.%2Fopen-swat-routes-dark-style.json">
+        <img src="img/play-shinjuku.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">Live</span>
+        <span class="gal-body"><span class="gal-title">Shinjuku</span><span class="gal-blurb">Shinjuku in 3D on Graphite, our quiet dark style for routes and data.</span><span class="gal-go">Open live →</span></span>
+      </a>
+      <a class="gal-card" href="demo/?site&amp;lon=139.7528&amp;lat=35.6825&amp;z=14.2&amp;style=.%2Fopen-streets-style.json">
+        <img src="img/play-tokyo.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">Live</span>
+        <span class="gal-body"><span class="gal-title">Japanese labels</span><span class="gal-blurb">Central Tokyo, with labels in Japanese and Latin script shaped by the engine.</span><span class="gal-go">Open live →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">In SWAT Studio: Data visualisation</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-county-unemployment.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">2017 Unemployment, U.S. Counties</span><span class="gal-blurb">3,220 counties, quantile choropleth (ColorBrewer RdPu-9).</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-nyc-earnings.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Block-level Earnings NYC</span><span class="gal-blurb">108,487 blocks from GeoArrow via GeoParquet, quantile (UberPool 6).</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-earthquakes.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">California Earthquakes</span><span class="gal-blurb">54,936 quakes by magnitude; a time histogram brush and playback.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-uk-commute.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Commute Pattern in England and Wales</span><span class="gal-blurb">679,643 home-to-work arcs (ONS 2011), GPU-instanced 3D arcs.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-nyc-taxi.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">NYC Taxi Trips</span><span class="gal-blurb">97,986 cab trips as arcs and points; a pickup-time brush and playback.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-sf-trees.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">San Francisco Street Tree Map</span><span class="gal-blurb">65,499 street trees binned into 50 m hexagons at runtime, as 3D columns.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-la-homes.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">$2M+ Homes Built in Los Angeles Since 2006</span><span class="gal-blurb">284,554 parcels in 600 m hexagons by mean year built (split&#x27;s hex half).</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-nyc-census.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">New York City Population by Census Tract</span><span class="gal-blurb">2010 census tracts raised and coloured by population (3D polygons).</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-la-homes-split.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">$2M+ Homes in LA, split map</span><span class="gal-blurb">Split map: hexagons by year built | homes by value; locked cameras, three live filters.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-world-flights.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">All the Flights in the World</span><span class="gal-blurb">adsb.lol (ODbL): an hour of global flights as fading trails on the globe.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-mvt-population.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Population (MVT)</span><span class="gal-blurb">2020 census blocks from the Census Bureau&#x27;s TIGERweb as a vector overlay; hover.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-fsq-places.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Foursquare Places (PMTiles)</span><span class="gal-blurb">FSQ OS Places (Apache-2.0): SF as vector PMTiles circles; hover.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-nyc-travel-times.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Travel times from JFK, split map</span><span class="gal-blurb">Split map of NYC taxi trips: median minutes from JFK, 12 vs 5 Jan 2023.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/kepler-ncep-radar.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">NCEP CONUS Radar (WMS)</span><span class="gal-blurb">live MRMS composite reflectivity from NOAA NCEP&#x27;s WMS, one GetMap per tile.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/big-points.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Clustering: 2 million points</span><span class="gal-blurb">2M synthetic points clustered on the fly; size/colour = count; click a cluster to zoom in.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">In SWAT Studio: Public transport analysis and visualisation</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-taito-megurin.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Megurin bus, Taito City</span><span class="gal-blurb">Taito City&#x27;s Megurin community bus around Ueno and Asakusa, on the clock.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-higashiyamato.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Higashiyamato city bus</span><span class="gal-blurb">A western-Tokyo community bus network, every bus on the clock.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-via-rail.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">VIA Rail Canada</span><span class="gal-blurb">Canada&#x27;s intercity trains from Halifax to Vancouver, each train on the clock.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-winnipeg.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Winnipeg Transit</span><span class="gal-blurb">A whole city&#x27;s buses: 87 routes and 6,200 weekday trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-sydney.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Sydney trains, metro &amp; ferries</span><span class="gal-blurb">A Sydney weekday: trains, metro, light rail, ferries and the 60 busiest bus routes.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-barrie.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Barrie buses, City of Barrie</span><span class="gal-blurb">Barrie&#x27;s weekday buses: 13 routes and 528 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-victoria.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Victoria buses, BC Transit</span><span class="gal-blurb">Victoria&#x27;s weekday buses: 66 routes and 3,113 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-kelowna.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Kelowna buses, BC Transit</span><span class="gal-blurb">Kelowna&#x27;s weekday buses: 32 routes and 1,308 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-edmonton.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Edmonton Transit Service</span><span class="gal-blurb">Edmonton&#x27;s weekday buses: 238 routes and 13,142 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-calgary.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Calgary Transit</span><span class="gal-blurb">Calgary&#x27;s weekday buses: 265 routes and 11,249 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-halifax.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Halifax Transit</span><span class="gal-blurb">Halifax&#x27;s weekday buses: 80 routes and 4,381 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-saint-john.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Saint John Transit</span><span class="gal-blurb">Saint John&#x27;s weekday buses: 15 routes and 474 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-regina.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Regina Transit</span><span class="gal-blurb">Regina&#x27;s weekday buses: 22 routes and 1,371 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-guelph.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Guelph Transit</span><span class="gal-blurb">Guelph&#x27;s weekday buses: 30 routes and 1,324 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-kingston.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Kingston Transit</span><span class="gal-blurb">Kingston&#x27;s weekday buses: 39 routes and 1,698 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-aomori.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Aomori city bus</span><span class="gal-blurb">Aomori&#x27;s weekday buses: 231 routes and 882 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-keifuku.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Keifuku Bus, Fukui</span><span class="gal-blurb">Fukui&#x27;s weekday buses: 64 routes and 568 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-nagoya-srt.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Nagoya SRT, City of Nagoya</span><span class="gal-blurb">Nagoya&#x27;s weekday buses: 1 routes and 12 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-akaiwa.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Akaiwa city bus, Okayama</span><span class="gal-blurb">Akaiwa&#x27;s weekday buses: 13 routes and 67 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-gunma-bus.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Gunma Bus, Takasaki</span><span class="gal-blurb">Takasaki&#x27;s weekday buses: 35 routes and 440 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-kan-etsu.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Kan-etsu Kotsu, northern Gunma</span><span class="gal-blurb">Northern Gunma&#x27;s weekday buses: 65 routes and 845 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-keisei-transit.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Keisei Transit Bus, Ichikawa</span><span class="gal-blurb">Ichikawa&#x27;s weekday buses: 20 routes and 642 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-otone.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Otone Kotsu bus, Toride</span><span class="gal-blurb">Toride&#x27;s weekday buses: 11 routes and 128 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-nishitokyo.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Hanabus, Nishitokyo City</span><span class="gal-blurb">Nishitokyo&#x27;s weekday buses: 7 routes and 252 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/gtfs-kokubunji.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Bunbus, Kokubunji City</span><span class="gal-blurb">Kokubunji&#x27;s weekday buses: 6 routes and 143 trips moving.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">In SWAT Studio: Basemaps</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/basic.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">OpenFreeMap Liberty</span><span class="gal-blurb">Keyless vector basemap; S toggles satellite imagery, G the globe.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/streets.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Streets</span><span class="gal-blurb">A full street basemap with icons and road shields, compiled natively.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/standard-dark.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Standard Dark</span><span class="gal-blurb">A monochrome night city map from style imports and config.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/tokyo.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Tokyo</span><span class="gal-blurb">Tokyo Station at z15: dense Japanese labels and road shields.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">In SWAT Studio: Data formats</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/csv-points.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">CSV / TSV</span><span class="gal-blurb">Plain-text rows with lat/lon columns; world cities styled by capital flag and population.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/pmtiles-remote.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">PMTiles (remote)</span><span class="gal-blurb">PMTiles: a single-file tile archive; Florence streamed over Range requests, no server.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">In SWAT Studio: Navigation</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="img/gallery/nav-drive.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Studio for Mac</span>
+        <span class="gal-body"><span class="gal-title">Turn-by-turn drive</span><span class="gal-blurb">Mapbox Streets with a simulated drive started on open.</span><span class="gal-go">Get SWAT Studio →</span></span>
+      </a>
+</div>
+<p class="gal-credit">The previews show open data from many publishers; sources and licences are listed in <a href="https://github.com/swatmobility/gpui-maps/blob/master/ATTRIBUTION.md">ATTRIBUTION.md</a>.</p>
+</div>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <p>gpui-maps is made by <a href="https://www.swatmobility.com/">SWAT Mobility</a>. Licensed under MIT or Apache-2.0. SWAT and the SWAT logo are trademarks of SWAT Mobility Pte. Ltd.; see <a href="https://github.com/swatmobility/gpui-maps/blob/master/TRADEMARK.md">the trademark policy</a>.</p>
+    <p>Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, served by <a href="https://openfreemap.org">OpenFreeMap</a> with the <a href="https://openmaptiles.org">OpenMapTiles</a> schema. Globe imagery: Sentinel-2 cloudless 2016 by EOX IT Services GmbH, CC BY 4.0, contains modified Copernicus Sentinel data 2016. Clouds: NASA Goddard Space Flight Center, Reto Stöckli. Stars: NASA/Goddard SVS; Gaia DR2: ESA/Gaia/DPAC. Megurin bus feed: Taito City Office, CC BY 4.0, via the ODPT catalogue.</p>
+    <ul class="foot-links">
+      <li><a href="https://github.com/swatmobility/gpui-maps">Source</a></li>
+      <li><a href="gallery.html">Gallery</a></li>
+      <li><a href="changelog.html">Changelog</a></li>
+      <li><a href="https://github.com/swatmobility/gpui-maps/blob/master/SUPPORT.md">Support</a></li>
+      <li><a href="https://github.com/swatmobility/gpui-maps/blob/master/SECURITY.md">Report a security issue</a></li>
+      <li>© 2026 SWAT Mobility Pte. Ltd.</li>
+    </ul>
+  </div>
+</footer>
+
+<script src="site.js?v=16" defer></script>
+</body>
+</html>

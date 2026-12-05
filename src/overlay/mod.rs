@@ -353,6 +353,27 @@ pub enum FeatureEvent {
     HoverLeave { feature: FeatureRef },
 }
 
+/// The user dragging a feature of a draggable source
+/// (`MapView::set_source_draggable`).
+///
+/// Its own event type rather than more `FeatureEvent` variants so that
+/// adding it broke no host's exhaustive `match`: subscribe to it beside
+/// `FeatureEvent` (`cx.subscribe(&map, |_, _, e: &FeatureDragEvent, cx| ..)`).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum FeatureDragEvent {
+    /// A press on the feature moved past the click tolerance: its drag
+    /// began. `lon_lat` is where the feature would sit now.
+    DragStart { feature: FeatureRef, lon_lat: (f64, f64) },
+    /// The dragged feature moved: one per mouse move, `lon_lat` where it
+    /// would sit. The map moves nothing itself; the host re-pushes the
+    /// source if it wants the feature to follow.
+    Drag { feature: FeatureRef, lon_lat: (f64, f64) },
+    /// The drag ended (the button came up): `lon_lat` is where the feature
+    /// was dropped. Every `DragStart` is followed by exactly one.
+    DragEnd { feature: FeatureRef, lon_lat: (f64, f64) },
+}
+
 /// A paint-only update, resolved against the source it names but not yet
 /// applied to it.
 ///

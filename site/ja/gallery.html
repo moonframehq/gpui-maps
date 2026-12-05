@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>ギャラリー: gpui-maps</title>
+<meta name="description" content="gpui-maps で作ったマップとシミュレーション。最初の列はブラウザ上で WebAssembly として、あなたの GPU でそのまま動きます。ほかは同じエンジンで作った無料のデスクトップアプリ、SWAT Studio で動きます。">
+<link rel="alternate" hreflang="en" href="https://gpui-maps.swatmobility.com/gallery.html">
+<link rel="alternate" hreflang="ja" href="https://gpui-maps.swatmobility.com/ja/gallery.html">
+<link rel="alternate" hreflang="x-default" href="https://gpui-maps.swatmobility.com/gallery.html">
+<script src="../lang.js?v=15"></script>
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../style.css?v=18">
+</head>
+<body class="page-gallery">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="flag-gb" viewBox="0 0 60 30"><clipPath id="flag-gb-t"><path d="M30,15h30v15zv15h-30zh-30v-15zv-15h30z"/></clipPath><path d="M0,0v30h60v-30z" fill="#012169"/><path d="M0,0L60,30M60,0L0,30" stroke="#fff" stroke-width="6"/><path d="M0,0L60,30M60,0L0,30" clip-path="url(#flag-gb-t)" stroke="#C8102E" stroke-width="4"/><path d="M30,0v30M0,15h60" stroke="#fff" stroke-width="10"/><path d="M30,0v30M0,15h60" stroke="#C8102E" stroke-width="6"/></symbol>
+  <symbol id="flag-jp" viewBox="0 0 30 20"><rect width="30" height="20" fill="#fff"/><circle cx="15" cy="10" r="6" fill="#BC002D"/></symbol>
+</svg>
+
+<header class="nav">
+  <div class="nav-in">
+    <a class="brand" href="./" aria-label="gpui-maps ホーム">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="9.25" fill="none" stroke="currentColor" stroke-width="1.5"/><ellipse cx="12" cy="12" rx="4.2" ry="9.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12h18" stroke="currentColor" stroke-width="1.5"/></svg>
+      gpui-maps
+    </a>
+    <a class="by" href="https://www.swatmobility.com" aria-label="gpui-maps の提供元：SWAT Mobility"><span>提供</span><img src="../img/swat@2x.png" width="68" height="14" alt=""></a>
+    <nav aria-label="セクション">
+      <a href="./#start">はじめに</a>
+      <a href="./#try">試す</a>
+      <a href="gallery.html" aria-current="page">ギャラリー</a>
+      <a href="./#features">機能</a>
+      <a href="./#agents">エージェント</a>
+      <a href="./#platforms">プラットフォーム</a>
+      <a href="./#studio">Studio</a>
+      <a href="./#support">サポート</a>
+    </nav>
+    <a class="nav-gh" href="https://github.com/swatmobility/gpui-maps">GitHub</a>
+    <div class="lang">
+      <button class="lang-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="lang-menu" aria-label="言語：日本語">
+        <svg class="flag" aria-hidden="true"><use href="#flag-jp"/></svg>JP
+        <svg class="chev" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </button>
+      <ul class="lang-menu" id="lang-menu" hidden>
+        <li><a href="../gallery.html" data-lang="en" hreflang="en" lang="en"><svg class="flag" aria-hidden="true"><use href="#flag-gb"/></svg>English</a></li>
+        <li><a href="gallery.html" data-lang="ja" hreflang="ja" lang="ja" aria-current="page"><svg class="flag" aria-hidden="true"><use href="#flag-jp"/></svg>日本語</a></li>
+      </ul>
+    </div>
+  </div>
+</header>
+
+<main id="top" class="gallery">
+<div class="wrap">
+<h1 class="gal-h1">ギャラリー</h1>
+<p class="gal-lead">gpui-maps で作ったマップとシミュレーション。最初の列はブラウザ上で WebAssembly として、あなたの GPU でそのまま動きます。ほかは同じエンジンで作った無料のデスクトップアプリ、SWAT Studio で動きます。</p>
+<h2 class="gal-h2">ブラウザでライブ</h2>
+<p class="gal-line">それぞれ Web デモを専用ページで開きます。15&nbsp;MB の WebAssembly モジュールを一度だけ読み込みます。</p>
+<div class="gal-grid">
+      <a class="gal-card" href="../demo/?site&amp;lang=ja&amp;lon=108&amp;lat=14&amp;look=space&amp;look_time=1762462800&amp;imagery=https%3A%2F%2Ftiles.maps.eox.at%2Fwmts%2F1.0.0%2Fs2cloudless_3857%2Fdefault%2Fg%2F%7Bz%7D%2F%7By%7D%2F%7Bx%7D.jpg&amp;style=.%2Fliberty-style.json&amp;z=1.60">
+        <img src="../img/play-globe.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">ライブ</span>
+        <span class="gal-body"><span class="gal-title">地球儀</span><span class="gal-blurb">雲と夜と星のある地球全体から、通りの一本までズームできます。ドラッグで回転、ピンチ、または ⌘ か Ctrl を押しながらスクロールでズーム。</span><span class="gal-go">ライブで開く →</span></span>
+      </a>
+      <a class="gal-card" href="../demo/?site&amp;lang=ja&amp;nav=sim&amp;route=singapore-bugis-marina-bay&amp;speed=2&amp;style=.%2Fliberty-style.json">
+        <img src="../img/play-nav.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">ライブ</span>
+        <span class="gal-body"><span class="gal-title">ターンバイターン</span><span class="gal-blurb">Ferrostar の Rust コアによる、シンガポール・ブギスのシミュレーション走行。一時停止、速度の変更、音声案内のオンができます。</span><span class="gal-go">ライブで開く →</span></span>
+      </a>
+      <a class="gal-card" href="../demo/?site&amp;lang=ja&amp;census=us_bg_2023&amp;style=.%2Fpositron-style.json">
+        <img src="../img/play-census.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">ライブ</span>
+        <span class="gal-body"><span class="gal-title">米国国勢調査</span><span class="gal-blurb">全米のブロックグループごとの世帯所得の中央値（ACS 2023）。ヒストグラム、所得フィルター、州ごとのグラフ付き。ブロックグループにポインターを合わせると数値が表示されます。</span><span class="gal-go">ライブで開く →</span></span>
+      </a>
+      <a class="gal-card" href="../demo/?site&amp;lang=ja&amp;lon=-73.985&amp;lat=40.754&amp;z=15.6&amp;pitch=60&amp;bearing=29&amp;style=.%2Fliberty-style.json">
+        <img src="../img/play-nyc.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">ライブ</span>
+        <span class="gal-body"><span class="gal-title">3D マンハッタン</span><span class="gal-blurb">ミッドタウン・マンハッタンの建物を 3D で。ドラッグで移動、右ドラッグ、Ctrl+ドラッグ、または 2 本指で傾きと回転。</span><span class="gal-go">ライブで開く →</span></span>
+      </a>
+      <a class="gal-card" href="../demo/?site&amp;lang=ja&amp;lon=139.7005&amp;lat=35.6895&amp;z=16&amp;pitch=60&amp;bearing=-25&amp;style=.%2Fopen-swat-routes-dark-style.json">
+        <img src="../img/play-shinjuku.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">ライブ</span>
+        <span class="gal-body"><span class="gal-title">新宿</span><span class="gal-blurb">ルートやデータのための落ち着いたダークスタイル Graphite で、新宿を 3D 表示。</span><span class="gal-go">ライブで開く →</span></span>
+      </a>
+      <a class="gal-card" href="../demo/?site&amp;lang=ja&amp;lon=139.7528&amp;lat=35.6825&amp;z=14.2&amp;style=.%2Fopen-streets-style.json">
+        <img src="../img/play-tokyo.webp" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge live">ライブ</span>
+        <span class="gal-body"><span class="gal-title">日本語ラベル</span><span class="gal-blurb">東京都心。日本語とローマ字のラベルをエンジン自身が組みます。</span><span class="gal-go">ライブで開く →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">SWAT Studio で: データの可視化</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-county-unemployment.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">2017 年 米国郡別失業率</span><span class="gal-blurb">3,220 郡を分位数で塗り分けた階級区分図（ColorBrewer RdPu-9）。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-nyc-earnings.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">NYC 街区別の所得</span><span class="gal-blurb">GeoParquet 経由の GeoArrow による 108,487 街区。分位数（UberPool 6）。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-earthquakes.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">カリフォルニアの地震</span><span class="gal-blurb">マグニチュード別の地震 54,936 件。時間ヒストグラムのブラシと再生。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-uk-commute.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">イングランドとウェールズの通勤パターン</span><span class="gal-blurb">自宅から職場への 679,643 本の弧（ONS 2011）。GPU インスタンシングの 3D アーク。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-nyc-taxi.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">NYC タクシーの乗車</span><span class="gal-blurb">タクシー 97,986 便を弧と点で。乗車時刻のブラシと再生。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-sf-trees.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">サンフランシスコの街路樹マップ</span><span class="gal-blurb">街路樹 65,499 本を実行時に 50 m の六角形へ集計し、3D の柱で表示。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-la-homes.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">2006 年以降にロサンゼルスで建てられた 200 万ドル超の住宅</span><span class="gal-blurb">284,554 区画を 600 m の六角形で平均建築年別に（分割地図の六角形側）。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-nyc-census.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ニューヨーク市の国勢調査区別人口</span><span class="gal-blurb">2010 年の国勢調査区を人口で立ち上げ、色分け（3D ポリゴン）。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-la-homes-split.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">LA の 200 万ドル超の住宅（分割地図）</span><span class="gal-blurb">分割地図：建築年別の六角形 | 価格別の住宅。カメラ連動、3 つのライブフィルター。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-world-flights.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">世界中のすべてのフライト</span><span class="gal-blurb">adsb.lol（ODbL）：世界の 1 時間分のフライトを、地球儀上の消えていく航跡で。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-mvt-population.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">人口（MVT）</span><span class="gal-blurb">国勢調査局 TIGERweb の 2020 年ブロックをベクターオーバーレイで。ホバーで詳細。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-fsq-places.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">Foursquare の施設（PMTiles）</span><span class="gal-blurb">FSQ OS Places（Apache-2.0）：サンフランシスコをベクター PMTiles の円で。ホバーで詳細。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-nyc-travel-times.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">JFK からの所要時間（分割地図）</span><span class="gal-blurb">NYC タクシー乗車の分割地図：JFK からの所要時間の中央値、2023 年 1 月 12 日と 5 日。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/kepler-ncep-radar.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">NCEP 米国本土レーダー（WMS）</span><span class="gal-blurb">NOAA NCEP の WMS によるライブの MRMS 合成反射強度。タイルごとに GetMap 1 回。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/big-points.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">クラスタリング：200 万点</span><span class="gal-blurb">合成データ 200 万点をその場でクラスタリング。大きさと色は件数。クラスターをクリックでズーム。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">SWAT Studio で: 公共交通の分析と可視化</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-taito-megurin.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">台東区循環バス めぐりん</span><span class="gal-blurb">上野・浅草周辺を走る台東区のコミュニティバス「めぐりん」を時刻どおりに。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-higashiyamato.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">東大和市コミュニティバス</span><span class="gal-blurb">東京西部のコミュニティバス網。すべてのバスが時刻どおりに走る。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-via-rail.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">VIA鉄道（カナダ）</span><span class="gal-blurb">ハリファックスからバンクーバーまで、カナダの都市間列車を時刻どおりに。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-winnipeg.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ウィニペグ・トランジット</span><span class="gal-blurb">都市全体のバス。87 路線、平日 6,200 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-sydney.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">シドニーの電車・メトロ・フェリー</span><span class="gal-blurb">シドニーの平日 1 日。電車・メトロ・ライトレール・フェリーと主要バス 60 路線が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-barrie.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">バリーのバス（バリー市）</span><span class="gal-blurb">バリーの平日のバス。13 路線、528 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-victoria.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ヴィクトリアのバス（BC Transit）</span><span class="gal-blurb">ヴィクトリアの平日のバス。66 路線、3,113 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-kelowna.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ケロウナのバス（BC Transit）</span><span class="gal-blurb">ケロウナの平日のバス。32 路線、1,308 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-edmonton.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">エドモントン交通局</span><span class="gal-blurb">エドモントンの平日のバス。238 路線、13,142 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-calgary.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">カルガリー・トランジット</span><span class="gal-blurb">カルガリーの平日のバス。265 路線、11,249 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-halifax.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ハリファックス・トランジット</span><span class="gal-blurb">ハリファックスの平日のバス。80 路線、4,381 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-saint-john.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">セントジョン・トランジット</span><span class="gal-blurb">セントジョンの平日のバス。15 路線、474 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-regina.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">レジャイナ・トランジット</span><span class="gal-blurb">レジャイナの平日のバス。22 路線、1,371 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-guelph.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ゲルフ・トランジット</span><span class="gal-blurb">ゲルフの平日のバス。30 路線、1,324 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-kingston.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">キングストン・トランジット</span><span class="gal-blurb">キングストンの平日のバス。39 路線、1,698 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-aomori.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">青森市営バス</span><span class="gal-blurb">青森の平日のバス。231 路線、882 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-keifuku.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">京福バス（福井）</span><span class="gal-blurb">福井の平日のバス。64 路線、568 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-nagoya-srt.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">名古屋 SRT（名古屋市）</span><span class="gal-blurb">名古屋の平日のバス。1 路線、12 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-akaiwa.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">赤磐市民バス（岡山県）</span><span class="gal-blurb">赤磐の平日のバス。13 路線、67 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-gunma-bus.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">群馬バス（高崎）</span><span class="gal-blurb">高崎の平日のバス。35 路線、440 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-kan-etsu.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">関越交通（群馬県北部）</span><span class="gal-blurb">群馬県北部の平日のバス。65 路線、845 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-keisei-transit.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">京成トランジットバス（市川）</span><span class="gal-blurb">市川の平日のバス。20 路線、642 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-otone.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">大利根交通バス（取手）</span><span class="gal-blurb">取手の平日のバス。11 路線、128 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-nishitokyo.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">はなバス（西東京市）</span><span class="gal-blurb">西東京の平日のバス。7 路線、252 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/gtfs-kokubunji.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ぶんバス（国分寺市）</span><span class="gal-blurb">国分寺の平日のバス。6 路線、143 便が動く。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">SWAT Studio で: ベースマップ</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/basic.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">OpenFreeMap Liberty</span><span class="gal-blurb">キー不要のベクターベースマップ。S で衛星画像、G で地球儀に切り替え。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/streets.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ストリート</span><span class="gal-blurb">アイコンや道路標識まで揃った街路ベースマップを、ネイティブにコンパイル。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/standard-dark.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">スタンダード・ダーク</span><span class="gal-blurb">スタイルの import と config で作るモノクロの夜の街の地図。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/tokyo.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">東京</span><span class="gal-blurb">ズーム 15 の東京駅。密集した日本語ラベルと道路標識。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">SWAT Studio で: データ形式</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/csv-points.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">CSV / TSV</span><span class="gal-blurb">緯度・経度の列を持つテキスト行。世界の都市を首都フラグと人口でスタイル設定。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/pmtiles-remote.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">PMTiles（リモート）</span><span class="gal-blurb">単一ファイルのタイルアーカイブ PMTiles。フィレンツェを Range リクエストで配信、サーバー不要。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+</div>
+<h2 class="gal-h2">SWAT Studio で: ナビゲーション</h2>
+<div class="gal-grid">
+      <a class="gal-card" href="./#studio">
+        <img src="../img/gallery/nav-drive.jpg" alt="" loading="lazy" width="720" height="450">
+        <span class="gal-badge">Mac 版 Studio</span>
+        <span class="gal-body"><span class="gal-title">ターンバイターン走行</span><span class="gal-blurb">Mapbox Streets 上で、開くと同時に走行シミュレーションが始まる。</span><span class="gal-go">SWAT Studio を入手 →</span></span>
+      </a>
+</div>
+<p class="gal-credit">プレビューは多くの提供元のオープンデータを表示しています。出典とライセンスは <a href="https://github.com/swatmobility/gpui-maps/blob/master/ATTRIBUTION.md">ATTRIBUTION.md</a> にあります。</p>
+</div>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <p>gpui-maps は <a href="https://www.swatmobility.com/">SWAT Mobility</a> が開発しています。ライセンスは MIT または Apache-2.0 です。SWAT および SWAT ロゴは SWAT Mobility Pte. Ltd. の商標です。詳しくは<a href="https://github.com/swatmobility/gpui-maps/blob/master/TRADEMARK.md">商標ポリシー</a>（英語）をご覧ください。</p>
+    <p>地図データ © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>。<a href="https://openfreemap.org">OpenFreeMap</a> が <a href="https://openmaptiles.org">OpenMapTiles</a> スキーマで配信。地球の画像：Sentinel-2 cloudless 2016（EOX IT Services GmbH、CC BY 4.0、改変した Copernicus Sentinel データ 2016 を含む）。雲：NASA Goddard Space Flight Center, Reto Stöckli。星：NASA/Goddard SVS、Gaia DR2：ESA/Gaia/DPAC。めぐりんバスのデータ：台東区（CC BY 4.0、ODPT カタログ経由）。</p>
+    <ul class="foot-links">
+      <li><a href="https://github.com/swatmobility/gpui-maps">ソース</a></li>
+      <li><a href="gallery.html">ギャラリー</a></li>
+      <li><a href="../changelog.html">更新履歴</a></li>
+      <li><a href="https://github.com/swatmobility/gpui-maps/blob/master/SUPPORT.md">サポート</a>（英語）</li>
+      <li><a href="https://github.com/swatmobility/gpui-maps/blob/master/SECURITY.md">セキュリティ問題の報告</a>（英語）</li>
+      <li>© 2026 SWAT Mobility Pte. Ltd.</li>
+    </ul>
+  </div>
+</footer>
+
+<script src="../site.js?v=16" defer></script>
+</body>
+</html>

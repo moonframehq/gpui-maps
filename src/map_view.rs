@@ -1031,6 +1031,58 @@ struct DragSample {
     y: f32,
 }
 
+/// The most coordinates an immediate source (`MapView::set_source_immediate`)
+/// may hold and still bake inside the push. Past it the source bakes off
+/// the UI thread like any other: a few thousand positions tessellate in
+/// well under a millisecond; a large one would hold up the frame.
+const IMMEDIATE_BAKE_MAX_POSITIONS: usize = 4096;
+
+/// Whether `features` are small enough to bake inside the push.
+fn fits_immediate_bake(features: &[crate::overlay::OverlayFeature]) -> bool {
+    use crate::overlay::OverlayGeometry;
+    let mut positions = 0usize;
+    for feature in features {
+        positions += match &feature.geometry {
+            OverlayGeometry::Point(points) => points.len(),
+            OverlayGeometry::Line(parts) => parts.iter().map(Vec::len).sum(),
+            OverlayGeometry::Polygon(polygons) => polygons.iter().flatten().map(Vec::len).sum(),
+            OverlayGeometry::Empty => 0,
+            // A tiled source's indexed geometry: never immediate.
+            _ => return false,
+        };
+        if positions > IMMEDIATE_BAKE_MAX_POSITIONS {
+            return false;
+        }
+    }
+    true
+}
+
+/// A left press on a feature of a draggable source (see
+/// [`MapView::set_source_draggable`]), from the press to the release.
+///
+/// Until the press travels past the click tolerance (`press_pans`) it is
+/// still a tap and nothing but the press's `Click` has been announced; past
+/// it, `DragStart` has gone out and every move announces `Drag`.
+#[derive(Debug, Clone)]
+struct FeatureDrag {
+    /// The feature pressed. Kept for the whole gesture even though the host
+    /// usually re-pushes the source on every `Drag` (which redefines
+    /// `index`): every event of one drag names the feature the same way.
+    feature: crate::overlay::FeatureRef,
+    /// Where the press went down, in the map's own pixels.
+    press: (f32, f32),
+    /// The press point minus the feature's own point on screen, for a
+    /// one-position Point feature (zero otherwise). Subtracted from the
+    /// cursor before unprojecting, so a pin grabbed by its head moves with
+    /// the cursor instead of jumping to put its anchor under it.
+    grab_offset: (f32, f32),
+    /// Past the click tolerance: `DragStart` has been announced.
+    started: bool,
+    /// The last position announced: what `DragEnd` reports when the release
+    /// happened where the map never saw it.
+    last_lon_lat: Option<(f64, f64)>,
+}
+
 /// A post-release pan glide in flight.
 ///
 /// `offset_*` is the TOTAL pixel distance the glide will cover, in the same
@@ -5168,6 +5220,34 @@ pub struct MapView {
     /// The highlighted features, one per source at most. See
     /// `set_feature_highlight`.
     feature_highlights: Vec<FeatureHighlight>,
+    /// The press on a draggable feature, while the left button is down.
+    /// Exclusive with `drag_start`: a press that starts one never pans.
+    feature_drag: Option<FeatureDrag>,
+    /// Sources whose features the user can drag. See
+    /// [`Self::set_source_draggable`].
+    draggable_sources: std::collections::HashSet<crate::overlay::SourceId>,
+    /// Sources that bake inside the push while small. See
+    /// [`Self::set_source_immediate`].
+    immediate_sources: std::collections::HashSet<crate::overlay::SourceId>,
+    /// The current left press has moved the camera (a pan, or a Shift
+    /// tilt/rotate that committed to an axis): its release is no tap.
+    press_moved: bool,
+    /// Whether the map announces `MapPointerEvent`s. See
+    /// [`Self::set_pointer_events`].
+    pointer_events: bool,
+    /// Whether a double-click zooms in. See [`Self::set_double_click_zoom`].
+    double_click_zoom: bool,
+    /// Whether a Shift+drag selects a box (`MapPointerEvent::Box`) instead
+    /// of tilting or rotating. See [`Self::set_box_select`].
+    box_select: bool,
+    /// The Shift+drag box in progress (`box_select` on).
+    box_drag: Option<BoxDrag>,
+    /// Whether Shift was held at the last left press: what a
+    /// `MapPointerEvent::Click` reports.
+    press_shift: bool,
+    /// The cursor the host asked for over the whole map. See
+    /// [`Self::set_map_cursor`].
+    map_cursor: Option<gpui::CursorStyle>,
     drag_start: Option<Point<Pixels>>,
     /// The left press has travelled past [`CLICK_TOLERANCE_PX`] and is
     /// panning; until then `drag_start` stays the press point.
@@ -5637,6 +5717,16 @@ impl MapView {
             grab_surface: false,
             drawn_frame: None,
             feature_highlights: Vec::new(),
+            feature_drag: None,
+            draggable_sources: std::collections::HashSet::new(),
+            immediate_sources: std::collections::HashSet::new(),
+            press_moved: false,
+            pointer_events: false,
+            double_click_zoom: true,
+            box_select: false,
+            box_drag: None,
+            press_shift: false,
+            map_cursor: None,
             drag_start: None,
             drag_panning: false,
             tilt_drag: None,
@@ -9493,6 +9583,17 @@ impl MapView {
         inside.then_some((x, y))
     }
 
+    /// [`Self::screen_point`] without the viewport test: where `lon`/`lat`
+    /// would be drawn even when that is off-screen. `None` only for a point
+    /// the planet hides or one behind the camera. For hit-testing a shape
+    /// some of whose vertices are off-screen.
+    #[must_use]
+    pub fn screen_point_unclipped(&self, lon: f64, lat: f64) -> Option<(f32, f32)> {
+        let camera = self.camera_control.camera();
+        let world = crate::overlay::geom::lon_lat_to_world(lon, lat);
+        crate::render::globe::project_world_outside_frame(camera, self.globe_enabled, world)
+    }
+
     /// Emits [`CameraEvent::Moved`] when the camera (or the globe switch)
     /// differs from the last one emitted. Called after each window paint
     /// and each [`Self::render_offscreen`], so a host hears every camera the
@@ -9853,8 +9954,12 @@ impl MapView {
         if let Some(feature) = current.clone() {
             cx.emit(crate::overlay::FeatureEvent::HoverEnter { feature });
         }
+        let cursor_before = self.feature_drag_cursor();
         self.hovered_feature = current;
         self.hover_probe = Some(HoverProbe { at: probe.at, camera: Some(camera) });
+        if self.feature_drag_cursor() != cursor_before {
+            cx.notify(); // the hand cursor is asked for in `paint`
+        }
     }
 
     /// Called from `paint` once the frame's camera is final: schedules
@@ -10067,6 +10172,279 @@ impl MapView {
         options: crate::overlay::SourceOptions,
     ) -> Result<(), crate::overlay::FeatureError> {
         self.overlay_store.declare_source(name, options)
+    }
+
+    /// Lets the user drag the features of source `name` (`on`), or stops
+    /// it (`!on`). A pin the user moves: an origin or a destination, a
+    /// waypoint.
+    ///
+    /// A left press on one of its features no longer pans the map. The
+    /// press still announces `FeatureEvent::Click`; once it moves past the
+    /// click tolerance the map announces `DragStart`, then `Drag` on every
+    /// mouse move, then `DragEnd` on release, each with the `lon_lat` the
+    /// feature would sit at. The map moves nothing itself: the host moves
+    /// the feature (`set_source` with the new position, on `Drag` for a
+    /// live drag or on `DragEnd` alone). Over such a feature the cursor is
+    /// an open hand, and a closed one while it is dragged.
+    ///
+    /// For a feature that is one Point, `lon_lat` keeps where on the
+    /// feature the user grabbed it: a pin grabbed by its head does not jump
+    /// to put its point under the cursor. For a line or a polygon it is the
+    /// ground under the cursor.
+    ///
+    /// Held by NAME, like the source declarations: it applies to whatever
+    /// the source holds now and after any push, and survives
+    /// `remove_source` (a later source of the same name is draggable too).
+    /// Turning it off mid-drag, or removing the source, lets that drag
+    /// finish: its `Drag` and `DragEnd` still arrive, naming the feature
+    /// pressed. The cursor follows on the next paint.
+    ///
+    /// The drag reports where the CURSOR is; a camera moving under a still
+    /// cursor (a wheel zoom mid-drag, an ease) emits no `Drag`, and the
+    /// next move or the release reports the right place again.
+    pub fn set_source_draggable(&mut self, name: &str, on: bool) {
+        if on {
+            self.draggable_sources.insert(name.into());
+        } else {
+            self.draggable_sources.remove(name);
+        }
+    }
+
+    /// Whether the user can drag source `name`'s features. See
+    /// [`Self::set_source_draggable`].
+    #[must_use]
+    pub fn source_is_draggable(&self, name: &str) -> bool {
+        self.draggable_sources.contains(name)
+    }
+
+    /// Bakes source `name` inside each push (`set_source`,
+    /// `set_source_from`) while it holds at most a few thousand positions,
+    /// instead of off the UI thread: the next frame draws and hit-tests
+    /// exactly what was pushed. For a shape being edited and its handles,
+    /// re-pushed on every mouse move, which would otherwise trail the
+    /// cursor by a bake. A larger push bakes off the thread as usual.
+    ///
+    /// Held by name, like [`Self::set_source_draggable`]. Read at each push.
+    pub fn set_source_immediate(&mut self, name: &str, on: bool) {
+        if on {
+            self.immediate_sources.insert(name.into());
+        } else {
+            self.immediate_sources.remove(name);
+        }
+    }
+
+    /// Whether source `name` bakes inside the push. See
+    /// [`Self::set_source_immediate`].
+    #[must_use]
+    pub fn source_is_immediate(&self, name: &str) -> bool {
+        self.immediate_sources.contains(name)
+    }
+
+    /// Turns [`MapPointerEvent`]s on or off (off by default): clicks,
+    /// double-clicks and moves anywhere on the map, with the ground under
+    /// the pointer. A drawing tool turns them on while it draws.
+    pub fn set_pointer_events(&mut self, on: bool) {
+        self.pointer_events = on;
+    }
+
+    /// Whether [`MapPointerEvent`]s are on. See [`Self::set_pointer_events`].
+    #[must_use]
+    pub fn pointer_events(&self) -> bool {
+        self.pointer_events
+    }
+
+    /// Whether a double-click zooms in. See [`Self::set_double_click_zoom`].
+    #[must_use]
+    pub fn double_click_zoom(&self) -> bool {
+        self.double_click_zoom
+    }
+
+    /// Whether a Shift+drag on the map selects a box instead of rotating or
+    /// tilting the camera (Mapbox GL Draw's `boxSelect`). While on, the
+    /// drag emits [`MapPointerEvent::Box`] on every move and once more with
+    /// `done` on release; the map does not move. A Shift+tap is still a
+    /// `Click` with `shift`. Off by default; needs `set_pointer_events`.
+    pub fn set_box_select(&mut self, on: bool) {
+        self.box_select = on;
+        if !on {
+            self.box_drag = None;
+        }
+    }
+
+    pub fn box_select(&self) -> bool {
+        self.box_select
+    }
+
+    /// Announces the Shift+drag box from `drag` (map pixels).
+    fn emit_box(&mut self, drag: BoxDrag, done: bool, cx: &mut gpui::Context<Self>) {
+        if !self.pointer_events {
+            return;
+        }
+        let ((x0, y0), (x1, y1)) = (drag.from, drag.to);
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| self.ground_lon_lat_at(x, y));
+        let corners = match corners {
+            [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]),
+            _ => None,
+        };
+        cx.emit(MapPointerEvent::Box { from: drag.from, to: drag.to, corners, done });
+    }
+
+    /// Whether a double-click zooms in (it does by default). A drawing tool
+    /// turns it off while a double-click finishes a shape. The
+    /// `MapPointerEvent::DoubleClick` is sent either way.
+    pub fn set_double_click_zoom(&mut self, on: bool) {
+        self.double_click_zoom = on;
+    }
+
+    /// The cursor over the whole map (`None`, the default: the host's own).
+    /// A drawing tool shows a crosshair. The hand over a draggable feature
+    /// still wins over it.
+    pub fn set_map_cursor(&mut self, cursor: Option<gpui::CursorStyle>, cx: &mut gpui::Context<Self>) {
+        if self.map_cursor != cursor {
+            self.map_cursor = cursor;
+            cx.notify();
+        }
+    }
+
+    /// Announces a tap at `(x, y)` (map pixels) when pointer events are on.
+    fn emit_pointer_click(&mut self, x: f32, y: f32, double: bool, cx: &mut gpui::Context<Self>) {
+        if !self.pointer_events {
+            return;
+        }
+        let Some(lon_lat) = self.ground_lon_lat_at(x, y) else { return };
+        let feature = self.feature_at(x, y);
+        cx.emit(if double {
+            MapPointerEvent::DoubleClick { lon_lat, x, y, feature, shift: self.press_shift }
+        } else {
+            MapPointerEvent::Click { lon_lat, x, y, feature, shift: self.press_shift }
+        });
+    }
+
+    /// A left press at `(x, y)` (map pixels) landed on `feature`: when its
+    /// source is draggable, that press is now the feature's drag rather
+    /// than a pan. Returns whether it was.
+    fn begin_feature_press(&mut self, feature: crate::overlay::FeatureRef, x: f32, y: f32) -> bool {
+        if !self.draggable_sources.contains(&*feature.source) {
+            return false;
+        }
+        // One position: grab it where it was grabbed. The drawn point, not
+        // `screen_point`'s viewport-clamped answer -- a pin half off the
+        // edge is still grabbable by its visible half.
+        let anchor = self
+            .overlay_store
+            .source_features(&feature.source)
+            .and_then(|features| features.get(feature.index))
+            .filter(|f| f.index == feature.index)
+            .and_then(|f| match &f.geometry {
+                crate::overlay::OverlayGeometry::Point(points) if points.len() == 1 => Some(points[0]),
+                _ => None,
+            })
+            .and_then(|(lon, lat)| {
+                let world = crate::overlay::geom::lon_lat_to_world(lon, lat);
+                crate::render::globe::project_world_outside_frame(self.camera_control.camera(), self.globe_enabled, world)
+            });
+        // An offset no marker could explain is not a grab: the drawn mesh
+        // (what was hit) can be a push behind the store, where `index` may
+        // name another feature. Then the cursor itself is the position.
+        let grab_offset = anchor
+            .map(|(ax, ay)| (x - ax, y - ay))
+            .filter(|(dx, dy)| dx.hypot(*dy) <= Self::MAX_GRAB_OFFSET_PX)
+            .unwrap_or((0.0, 0.0));
+        self.feature_drag = Some(FeatureDrag { feature, press: (x, y), grab_offset, started: false, last_lon_lat: None });
+        // Grabbing a pin stops a glide, as grabbing the map does.
+        self.pan_inertia = None;
+        true
+    }
+
+    /// The left button moved to `at` (map pixels) during a feature press;
+    /// `held` is whether it is still down.
+    fn feature_drag_moved(&mut self, at: (f32, f32), held: bool, cx: &mut gpui::Context<Self>) {
+        if !held {
+            // Released where the map never saw it (outside the window).
+            self.end_feature_drag_unseen(cx);
+            self.retest_hover_at(at);
+            return;
+        }
+        let Some(mut drag) = self.feature_drag.take() else { return };
+        if !drag.started && !press_pans(at.0 - drag.press.0, at.1 - drag.press.1, false) {
+            // Still a tap.
+            self.feature_drag = Some(drag);
+            return;
+        }
+        // Off the planet (above the horizon, past the globe's limb): the
+        // feature stays where it was last shown until the cursor comes back.
+        let Some(lon_lat) = self.ground_lon_lat_at(at.0 - drag.grab_offset.0, at.1 - drag.grab_offset.1) else {
+            self.feature_drag = Some(drag);
+            return;
+        };
+        let feature = drag.feature.clone();
+        if drag.started {
+            cx.emit(crate::overlay::FeatureDragEvent::Drag { feature, lon_lat });
+        } else {
+            drag.started = true;
+            cx.emit(crate::overlay::FeatureDragEvent::DragStart { feature, lon_lat });
+        }
+        drag.last_lon_lat = Some(lon_lat);
+        self.feature_drag = Some(drag);
+        cx.notify();
+    }
+
+    /// The left button came up at `at` (map pixels). Returns whether that
+    /// ended a feature press (which then owes the pan release nothing).
+    fn feature_drag_released(&mut self, at: (f32, f32), cx: &mut gpui::Context<Self>) -> bool {
+        let Some(drag) = self.feature_drag.take() else { return false };
+        if !drag.started {
+            // Never moved: a tap on the feature.
+            self.emit_pointer_click(at.0, at.1, false, cx);
+        }
+        if drag.started {
+            let here = self.ground_lon_lat_at(at.0 - drag.grab_offset.0, at.1 - drag.grab_offset.1);
+            if let Some(lon_lat) = here.or(drag.last_lon_lat) {
+                cx.emit(crate::overlay::FeatureDragEvent::DragEnd { feature: drag.feature, lon_lat });
+            }
+        }
+        self.retest_hover_at(at);
+        cx.notify();
+        true
+    }
+
+    /// Ends a feature press whose release the map never saw: `DragEnd` at
+    /// the last place the feature was shown, if it had started. A no-op
+    /// with no press live.
+    fn end_feature_drag_unseen(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(drag) = self.feature_drag.take() else { return };
+        if let (true, Some(lon_lat)) = (drag.started, drag.last_lon_lat) {
+            cx.emit(crate::overlay::FeatureDragEvent::DragEnd { feature: drag.feature, lon_lat });
+        }
+        cx.notify();
+    }
+
+    /// After a drag: hover was not tested during it, and the host has
+    /// usually re-pushed the source under the cursor, so the hover (and the
+    /// hand cursor) is owed a re-test at `at` -- `sync_hover_to_camera`
+    /// runs it after the next paint.
+    fn retest_hover_at(&mut self, at: (f32, f32)) {
+        self.hover_probe = Some(HoverProbe { at, camera: None });
+    }
+
+    /// The farthest from a Point feature's own position a press on it can
+    /// be and still count as grabbing it there (a pin icon's size, with
+    /// room to spare).
+    const MAX_GRAB_OFFSET_PX: f32 = 64.0;
+
+    /// The cursor the map asks for over itself: a closed hand while a
+    /// feature is dragged, an open one over a draggable feature (or pressed
+    /// on one, not yet moved), and `None` -- the host's choice -- otherwise.
+    fn feature_drag_cursor(&self) -> Option<gpui::CursorStyle> {
+        match &self.feature_drag {
+            Some(drag) if drag.started => Some(gpui::CursorStyle::ClosedHand),
+            Some(_) => Some(gpui::CursorStyle::OpenHand),
+            None => self
+                .hovered_feature
+                .as_ref()
+                .filter(|f| self.draggable_sources.contains(&*f.source))
+                .map(|_| gpui::CursorStyle::OpenHand),
+        }
     }
 
     /// Declares a source's colours as EXPRESSIONS over its features' own
@@ -10778,6 +11156,26 @@ impl MapView {
             }
             return;
         };
+
+        // An immediate source (`set_source_immediate`) that is small enough
+        // bakes HERE, in the push, so the next frame draws it and hit-tests
+        // it: an edit handle or the shape being edited follows the cursor
+        // in the same frame instead of one bake behind. Not tiled, so the
+        // whole-source plan is everything it draws.
+        if !tiles_building
+            && self.immediate_sources.contains(name)
+            && self.overlay_store.source_features(name).is_some_and(fits_immediate_bake)
+        {
+            let (origin, bracket) = (plan.origin, plan.bracket);
+            if let Ok((mesh, ranges, extras)) = tessellate_overlay(&plan, &|| false, Default::default()) {
+                crate::render::alloc::note_overlay_bake(mesh.vertices.len(), ranges.len());
+                let baked = DrawnOverlayMesh::new(origin, mesh, ranges, bracket).with_extras(extras);
+                // Small by construction: dropping the displaced mesh here
+                // costs what the bake did.
+                drop(self.install_overlay_mesh(&source, generation, baked));
+                return;
+            }
+        }
 
         // `runtime` is set by every constructor; the `else` is defensive. The handle to
         // install through comes from `cx.spawn` itself rather than
@@ -16432,6 +16830,12 @@ impl gpui::Element for MapView {
         // trigger the user-initiated redraw that recovery depends on.
         let entity = self.self_handle.clone();
 
+        // The hand over a draggable feature (`set_source_draggable`). Only
+        // then: any other cursor over the map stays the host's to choose.
+        if let Some(style) = self.feature_drag_cursor().or(self.map_cursor) {
+            window.set_cursor_style(style, hitbox);
+        }
+
         // Live zoom readout in the window title, so a human comparing this
         // renderer against a reference map side-by-side can read the exact
         // zoom level without console access. No-op unless the embedding
@@ -16460,6 +16864,11 @@ impl gpui::Element for MapView {
                     return;
                 }
                 let Some(entity) = entity.clone() else { return };
+                // A press whose release the map never saw (a click that
+                // refocused the window): that drag is over before this
+                // press starts anything, so every DragStart still gets its
+                // one DragEnd and a stale drag never steals this gesture.
+                let _ = entity.update(cx, |view, cx| view.end_feature_drag_unseen(cx));
 
                 // The compass, if shown, is checked FIRST and, on a hit,
                 // returns before any of the feature-click/double-click/drag
@@ -16541,7 +16950,9 @@ impl gpui::Element for MapView {
                 // A click on a feature is announced before the drag/zoom
                 // bookkeeping below, and does not consume the event: a
                 // press on a feature still pans the map, exactly as a
-                // press anywhere else does.
+                // press anywhere else does -- unless its source is
+                // draggable (`set_source_draggable`), when the press is
+                // that feature's drag instead (Ctrl+press still orbits).
                 //
                 // ONLY on the first press of a gesture. gpui delivers a
                 // double-click as two `MouseDownEvent`s, the second carrying
@@ -16550,40 +16961,71 @@ impl gpui::Element for MapView {
                 // caller that opens a detail panel per click opens it twice.
                 // The double-click branch below returns early, but it does so
                 // AFTER this block, which is why the gate has to be here.
+                let _ = entity.update(cx, |view, _| view.press_shift = event.modifiers.shift);
+                let mut feature_press = false;
                 if event.click_count == 1 {
                     let local_x = f32::from(event.position.x - bounds.origin.x);
                     let local_y = f32::from(event.position.y - bounds.origin.y);
-                    let _ = entity.update(cx, |view, cx| {
-                        if let Some(feature) = view.feature_at(local_x, local_y) {
+                    feature_press = entity
+                        .update(cx, |view, cx| {
+                            let Some(feature) = view.feature_at(local_x, local_y) else { return false };
                             // The point the user actually pointed at, not
                             // the feature's centre -- a caller positioning
                             // UI wants where the click landed.
                             if let Some(lon_lat) = view.ground_lon_lat_at(local_x, local_y) {
-                                cx.emit(crate::overlay::FeatureEvent::Click { feature, lon_lat });
+                                cx.emit(crate::overlay::FeatureEvent::Click { feature: feature.clone(), lon_lat });
                             }
-                        }
-                    });
+                            if event.modifiers.control && view.orientation_gestures.ctrl_drag {
+                                return false;
+                            }
+                            let pressed = view.begin_feature_press(feature, local_x, local_y);
+                            if pressed {
+                                cx.notify(); // the open-hand cursor
+                            }
+                            pressed
+                        })
+                        .unwrap_or(false);
                 }
 
                 if event.click_count >= 2 {
                     let local_x = f32::from(event.position.x - bounds.origin.x);
                     let local_y = f32::from(event.position.y - bounds.origin.y);
                     let _ = entity.update(cx, |view, cx| {
+                        // The second press only: a third is no new double-click.
+                        if event.click_count == 2 {
+                            view.emit_pointer_click(local_x, local_y, true, cx);
+                        }
+                        if !view.double_click_zoom {
+                            return;
+                        }
                         view.queue_zoom_towards_point(1.0, local_x, local_y, false);
                         cx.notify();
                     });
                     return; // a double-click zooms; it does not also start a drag
+                }
+                if feature_press {
+                    return; // the feature's drag, not the camera's
                 }
                 let _ = entity.update(cx, |view, cx| {
                     // Ctrl+drag orbits (MapLibre's Ctrl+left drag-rotate):
                     // the right-drag for a one-button trackpad. macOS
                     // reports a Ctrl+click as a LEFT press with Control
                     // held, so this is where it arrives.
+                    if view.box_select && view.pointer_events && event.modifiers.shift && !event.modifiers.control {
+                        // A Shift+drag box, not a tilt: the camera stays.
+                        let at = (f32::from(event.position.x - bounds.origin.x), f32::from(event.position.y - bounds.origin.y));
+                        view.box_drag = Some(BoxDrag { from: at, to: at, started: false });
+                        // Grabbing the map stops a glide, as a pan does: the
+                        // box's ground corners must not slide under it.
+                        view.pan_inertia = None;
+                        return;
+                    }
                     if event.modifiers.control && view.orientation_gestures.ctrl_drag {
                         view.orbit_drag = Some(OrbitDrag { button: gpui::MouseButton::Left, last: event.position });
                     } else {
                         view.drag_start = Some(event.position);
                         view.drag_panning = false;
+                        view.press_moved = false;
                     }
                     // Grabbing the map stops it dead, the way catching a
                     // spinning wheel does: an in-flight glide must not keep
@@ -16620,6 +17062,10 @@ impl gpui::Element for MapView {
                 let _ = entity.update(cx, |view, cx| {
                     // Neither consumer of a right press is on: nothing to do,
                     // no `cx.notify()`, exactly as before either existed.
+                    // A feature drag owns the pointer until the left release.
+                    if view.feature_drag.is_some() {
+                        return;
+                    }
                     if !view.nav_enabled && !view.orientation_gestures.right_drag {
                         return;
                     }
@@ -16654,6 +17100,19 @@ impl gpui::Element for MapView {
                 }
                 let Some(entity) = entity.clone() else { return };
                 let _ = entity.update(cx, |view, cx| {
+                    // A feature drag owns the pointer: no hover is tested
+                    // under it (the dragged feature would be under the
+                    // cursor anyway, a frame behind) and no camera gesture.
+                    if view.feature_drag.is_some() {
+                        let at = (
+                            f32::from(event.position.x - bounds.origin.x),
+                            f32::from(event.position.y - bounds.origin.y),
+                        );
+                        // ANY held button: a right press mid-drag reports its
+                        // drags as RIGHT on macOS, and is not a release.
+                        view.feature_drag_moved(at, event.pressed_button.is_some(), cx);
+                        return;
+                    }
                     // Hover first, and OUTSIDE the drag guard below: the
                     // cursor moves over features whether or not a button is
                     // down, and the guard returns early on the (common)
@@ -16707,7 +17166,23 @@ impl gpui::Element for MapView {
                             }
                         }
                     }
+                    // The cursor is asked for in `paint`: a hover onto or
+                    // off a draggable feature owes a paint for the hand.
+                    let cursor_before = view.feature_drag_cursor();
                     view.hovered_feature = current;
+                    if view.feature_drag_cursor() != cursor_before {
+                        cx.notify();
+                    }
+                    // The pointer anywhere on the map, for a drawing tool:
+                    // only with no button held (a held one pans or drags)
+                    // and only over the map (the same gate as the hover).
+                    if view.pointer_events && event.pressed_button.is_none() {
+                        if let Some(at) = view.hover_probe.map(|probe| probe.at) {
+                            if let Some(lon_lat) = view.ground_lon_lat_at(at.0, at.1) {
+                                cx.emit(MapPointerEvent::Move { lon_lat, x: at.0, y: at.1 });
+                            }
+                        }
+                    }
 
                     if let Some(orbit) = view.orbit_drag {
                         // ANY held button continues it, not only the one
@@ -16739,6 +17214,28 @@ impl gpui::Element for MapView {
                         return;
                     }
 
+                    if let Some(mut drag) = view.box_drag {
+                        if event.pressed_button != Some(gpui::MouseButton::Left) {
+                            // Released where we never saw it (outside the
+                            // window): the box is dropped, not applied, and
+                            // a consumer drawing it is told so.
+                            view.box_drag = None;
+                            if drag.started && view.pointer_events {
+                                cx.emit(MapPointerEvent::Box { from: drag.from, to: drag.to, corners: None, done: true });
+                            }
+                            return;
+                        }
+                        drag.to = (f32::from(event.position.x - bounds.origin.x), f32::from(event.position.y - bounds.origin.y));
+                        if !drag.started {
+                            let (dx, dy) = (drag.to.0 - drag.from.0, drag.to.1 - drag.from.1);
+                            drag.started = press_pans(dx, dy, false);
+                        }
+                        view.box_drag = Some(drag);
+                        if drag.started {
+                            view.emit_box(drag, false, cx);
+                        }
+                        return;
+                    }
                     let Some(start) = view.drag_start else { return };
                     if event.pressed_button != Some(gpui::MouseButton::Left) {
                         view.drag_start = None;
@@ -16768,6 +17265,7 @@ impl gpui::Element for MapView {
                         if drag.axis.is_none()
                             && drag.travel_x.max(drag.travel_y) >= DRAG_AXIS_LOCK_THRESHOLD_PX
                         {
+                            view.press_moved = true;
                             drag.axis = Some(if drag.travel_x >= drag.travel_y {
                                 TiltDragAxis::Rotate
                             } else {
@@ -16813,6 +17311,7 @@ impl gpui::Element for MapView {
                             return;
                         }
                         view.drag_panning = true;
+                        view.press_moved = true;
                         view.pan_by_pixels(
                             dx,
                             dy,
@@ -16843,6 +17342,15 @@ impl gpui::Element for MapView {
                     return;
                 }
                 let Some(entity) = entity.clone() else { return };
+                // A feature press ends on the left release (`DragEnd` if it
+                // moved) before anything else looks at it: it was never a
+                // camera gesture, so no orbit, release rule or fling.
+                if event.button == gpui::MouseButton::Left {
+                    let up = (f32::from(event.position.x - bounds.origin.x), f32::from(event.position.y - bounds.origin.y));
+                    if entity.update(cx, |view, cx| view.feature_drag_released(up, cx)).unwrap_or(false) {
+                        return;
+                    }
+                }
                 // An orbit ends on its own button's release -- a Ctrl+drag
                 // (left) here, a right-drag below -- with the rotation throw
                 // a Shift+drag rotate gets.
@@ -16885,12 +17393,33 @@ impl gpui::Element for MapView {
                 if orbit_ended || event.button != gpui::MouseButton::Left {
                     return;
                 }
+                let boxed = entity
+                    .update(cx, |view, cx| {
+                        let Some(mut drag) = view.box_drag.take() else { return false };
+                        drag.to = (f32::from(event.position.x - bounds.origin.x), f32::from(event.position.y - bounds.origin.y));
+                        if drag.started {
+                            view.emit_box(drag, true, cx);
+                        } else {
+                            view.emit_pointer_click(drag.from.0, drag.from.1, false, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if boxed {
+                    return;
+                }
                 let _ = entity.update(cx, |view, cx| {
                     // This handler is ungated, but mouse-down is
                     // hitbox-gated: a release that ends a press made
                     // elsewhere is not the end of OUR gesture, so it must
                     // not reach the controller's release rules.
                     let gesture_was_live = view.drag_start.is_some() || view.tilt_drag.is_some();
+                    // Pressed and released without panning or tilting: a tap.
+                    let tap = view.drag_start.is_some() && !view.press_moved;
+                    if tap {
+                        let up = (f32::from(event.position.x - bounds.origin.x), f32::from(event.position.y - bounds.origin.y));
+                        view.emit_pointer_click(up.0, up.1, false, cx);
+                    }
                     view.drag_start = None;
                     // A rotation gesture that ends near north settles ON
                     // north. Only on release, and only for a drag that
@@ -22070,6 +22599,7 @@ impl gpui::Render for MapView {
 }
 
 impl gpui::EventEmitter<crate::overlay::FeatureEvent> for MapView {}
+impl gpui::EventEmitter<crate::overlay::FeatureDragEvent> for MapView {}
 
 /// What a [`MapView`] tells its host about its camera
 /// (`cx.subscribe(&map, |host, map, event, cx| ...)`).
@@ -22089,6 +22619,46 @@ pub enum CameraEvent {
 }
 
 impl gpui::EventEmitter<CameraEvent> for MapView {}
+
+/// The pointer on the map, anywhere on it -- not only over a feature, as
+/// [`crate::overlay::FeatureEvent`] is. What a drawing tool needs: a click on
+/// empty ground adds a vertex, a move draws the line to the cursor, a
+/// double-click finishes the shape. Off until
+/// [`MapView::set_pointer_events`] turns it on.
+///
+/// `lon_lat` is the ground under the pointer; `x`/`y` are the map's own
+/// logical pixels. `feature` is the topmost feature there, if any.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum MapPointerEvent {
+    /// A left press and release that did not move past the click
+    /// tolerance: a tap, not a pan or a feature drag. Sent on release.
+    Click { lon_lat: (f64, f64), x: f32, y: f32, feature: Option<crate::overlay::FeatureRef>, shift: bool },
+    /// The second press of a double-click. Zooms in as well unless
+    /// [`MapView::set_double_click_zoom`] turned that off.
+    DoubleClick { lon_lat: (f64, f64), x: f32, y: f32, feature: Option<crate::overlay::FeatureRef>, shift: bool },
+    /// The pointer moved over the map with no button held (a held button
+    /// is a pan or a drag). Once per mouse move.
+    Move { lon_lat: (f64, f64), x: f32, y: f32 },
+    /// A Shift+drag box ([`MapView::set_box_select`]): `from` the press,
+    /// `to` the pointer, in map pixels. `corners` is the ground under the
+    /// box's four corners (from, then clockwise on screen); `None` when a
+    /// corner is off the ground (sky, or off a globe), or on a `done` that
+    /// cancels (the release happened outside the window). Sent on every
+    /// move and once more with `done` on release.
+    Box { from: (f32, f32), to: (f32, f32), corners: Option<[(f64, f64); 4]>, done: bool },
+}
+
+impl gpui::EventEmitter<MapPointerEvent> for MapView {}
+
+/// A Shift+drag box in progress, in map pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BoxDrag {
+    from: (f32, f32),
+    to: (f32, f32),
+    /// Moved past the click tolerance: a box, not a Shift+tap.
+    started: bool,
+}
 
 /// What changed between two hover states.
 #[derive(Debug, Clone, PartialEq)]
@@ -40316,6 +40886,288 @@ mod headless_input_tests {
                 .detach();
         });
         (view, cx, events)
+    }
+
+    type DragEvents = std::rc::Rc<std::cell::RefCell<Vec<crate::overlay::FeatureDragEvent>>>;
+
+    /// Records the map's `FeatureDragEvent`s.
+    fn drag_sink(view: &Entity<MapView>, cx: &mut VisualTestContext) -> DragEvents {
+        let events: DragEvents = Default::default();
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(view, move |_, event: &crate::overlay::FeatureDragEvent, _| sink.borrow_mut().push(event.clone()))
+                .detach();
+        });
+        events
+    }
+
+    /// The recorded drag events, as (kind, lon_lat).
+    fn drag_events(events: &DragEvents) -> Vec<(&'static str, (f64, f64))> {
+        events
+            .borrow()
+            .iter()
+            .map(|event| match event {
+                crate::overlay::FeatureDragEvent::DragStart { lon_lat, .. } => ("start", *lon_lat),
+                crate::overlay::FeatureDragEvent::Drag { lon_lat, .. } => ("drag", *lon_lat),
+                crate::overlay::FeatureDragEvent::DragEnd { lon_lat, .. } => ("end", *lon_lat),
+            })
+            .collect()
+    }
+
+    /// A Google-Maps-style origin pin: a press on a draggable source's
+    /// feature is that feature's drag. A move inside the click tolerance is
+    /// still a tap; past it, `DragStart`, `Drag` per move, `DragEnd` where it
+    /// was dropped -- and the camera never moves.
+    #[test]
+    fn a_press_on_a_draggable_feature_drags_it_and_never_pans() {
+        let mut app = TestAppContext::single();
+        let (view, cx, events) = hovering_window(&mut app);
+        let drags = drag_sink(&view, cx);
+        view.update(cx, |v, _| v.set_source_draggable("blocks", true));
+        let camera = view.read_with(cx, |v, _| *v.camera());
+        let at = centre(&view, cx);
+        let left = gpui::MouseButton::Left;
+
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        assert_eq!(view.read_with(cx, |v, _| v.feature_drag_cursor()), Some(gpui::CursorStyle::OpenHand), "an open hand over it");
+        cx.simulate_mouse_down(at, left, Modifiers::default());
+        assert!(
+            matches!(events.borrow().last(), Some(crate::overlay::FeatureEvent::Click { feature, .. }) if &*feature.source == "blocks"),
+            "the press still clicks: {:?}",
+            events.borrow()
+        );
+        cx.simulate_mouse_move(at + gpui::point(px(2.0), px(0.0)), left, Modifiers::default());
+        assert!(drag_events(&drags).is_empty(), "inside the click tolerance it is still a tap");
+
+        let first = at + gpui::point(px(60.0), px(40.0));
+        let second = at + gpui::point(px(90.0), px(45.0));
+        cx.simulate_mouse_move(first, left, Modifiers::default());
+        assert_eq!(view.read_with(cx, |v, _| v.feature_drag_cursor()), Some(gpui::CursorStyle::ClosedHand), "a closed hand while dragged");
+        cx.simulate_mouse_move(second, left, Modifiers::default());
+        cx.simulate_mouse_up(second, left, Modifiers::default());
+
+        let ground = |p: gpui::Point<Pixels>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| v.ground_lon_lat_at(f32::from(p.x), f32::from(p.y))).expect("on the ground")
+        };
+        let (first_ll, second_ll) = (ground(first, cx), ground(second, cx));
+        assert_eq!(
+            drag_events(&drags),
+            vec![("start", first_ll), ("drag", second_ll), ("end", second_ll)],
+            "a polygon follows the cursor itself"
+        );
+        assert_eq!(view.read_with(cx, |v, _| *v.camera()), camera, "the camera never moved");
+        assert!(view.read_with(cx, |v, _| v.feature_drag.is_none() && v.drag_start.is_none() && v.pan_inertia.is_none()));
+    }
+
+    /// The same gesture on a source nobody made draggable pans the map, as
+    /// it always has, and announces no drag.
+    #[test]
+    fn a_press_on_a_feature_of_an_ordinary_source_still_pans() {
+        let mut app = TestAppContext::single();
+        let (view, cx, events) = hovering_window(&mut app);
+        let drags = drag_sink(&view, cx);
+        let camera = view.read_with(cx, |v, _| *v.camera());
+        let at = centre(&view, cx);
+        let left = gpui::MouseButton::Left;
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        assert_eq!(view.read_with(cx, |v, _| v.feature_drag_cursor()), None, "the cursor stays the host's");
+        cx.simulate_mouse_down(at, left, Modifiers::default());
+        cx.simulate_mouse_move(at + gpui::point(px(60.0), px(40.0)), left, Modifiers::default());
+        cx.simulate_mouse_up(at + gpui::point(px(60.0), px(40.0)), left, Modifiers::default());
+        assert!(drag_events(&drags).is_empty(), "{:?}", events.borrow());
+        assert_ne!(view.read_with(cx, |v, _| *v.camera()), camera, "the map panned");
+    }
+
+    /// A release the map never saw (outside the window) still ends the
+    /// drag, at the last place the feature was shown, on the next move.
+    #[test]
+    fn a_drag_released_outside_the_window_ends_where_it_was_last_shown() {
+        let mut app = TestAppContext::single();
+        let (view, cx, _events) = hovering_window(&mut app);
+        let drags = drag_sink(&view, cx);
+        view.update(cx, |v, _| v.set_source_draggable("blocks", true));
+        let at = centre(&view, cx);
+        let left = gpui::MouseButton::Left;
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_mouse_down(at, left, Modifiers::default());
+        let moved = at + gpui::point(px(50.0), px(0.0));
+        cx.simulate_mouse_move(moved, left, Modifiers::default());
+        cx.simulate_mouse_move(at + gpui::point(px(70.0), px(0.0)), None, Modifiers::default());
+        let last = view.read_with(cx, |v, _| v.ground_lon_lat_at(f32::from(moved.x), f32::from(moved.y))).unwrap();
+        assert_eq!(drag_events(&drags), vec![("start", last), ("end", last)]);
+        assert!(view.read_with(cx, |v, _| v.feature_drag.is_none()));
+    }
+
+    /// A pin grabbed by its head keeps the grab: the reported position is
+    /// the cursor minus where on the pin it was pressed, so the pin does
+    /// not jump to put its point under the cursor.
+    #[test]
+    fn a_point_feature_keeps_where_it_was_grabbed() {
+        let mut view = over_the_square();
+        view.overlay_store
+            .set_source(
+                "pins",
+                r#"{"type":"FeatureCollection","features":[{"type":"Feature","id":"a",
+                    "geometry":{"type":"Point","coordinates":[103.85,1.30]},"properties":{}}]}"#,
+                view.display_zoom(),
+            )
+            .unwrap();
+        view.set_source_draggable("pins", true);
+        let feature = crate::overlay::FeatureRef { source: "pins".into(), index: 0, id: None };
+        let (px_x, px_y) = view.screen_point(103.85, 1.30).expect("the pin is on screen");
+        assert!(view.begin_feature_press(feature.clone(), px_x + 10.0, px_y - 30.0));
+        let drag = view.feature_drag.clone().expect("pressed");
+        assert!((drag.grab_offset.0 - 10.0).abs() < 0.01 && (drag.grab_offset.1 + 30.0).abs() < 0.01, "{:?}", drag.grab_offset);
+
+        let mut other = over_the_square();
+        assert!(!other.begin_feature_press(feature, px_x, px_y), "a source nobody made draggable is not pressed");
+        assert!(other.feature_drag.is_none());
+    }
+
+    type PointerEvents = std::rc::Rc<std::cell::RefCell<Vec<MapPointerEvent>>>;
+
+    /// Records the map's `MapPointerEvent`s.
+    fn pointer_sink(view: &Entity<MapView>, cx: &mut VisualTestContext) -> PointerEvents {
+        let events: PointerEvents = Default::default();
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(view, move |_, event: &MapPointerEvent, _| sink.borrow_mut().push(event.clone())).detach();
+        });
+        events
+    }
+
+    /// A drawing tool's input: with pointer events on, a tap on empty
+    /// ground is a `Click` there (with no feature), a tap on a feature
+    /// names it, a move with no button is a `Move`, and a pan is none of
+    /// them. Off (the default), nothing.
+    #[test]
+    fn pointer_events_report_taps_and_moves_anywhere_but_not_pans() {
+        let mut app = TestAppContext::single();
+        let (view, cx, _events) = hovering_window(&mut app);
+        let pointer = pointer_sink(&view, cx);
+        let left = gpui::MouseButton::Left;
+        let empty = gpui::point(px(30.0), px(30.0));
+
+        cx.simulate_mouse_move(empty, None, Modifiers::default());
+        cx.simulate_click(empty, Modifiers::default());
+        assert!(pointer.borrow().is_empty(), "off by default: {:?}", pointer.borrow());
+
+        view.update(cx, |v, _| v.set_pointer_events(true));
+        cx.simulate_mouse_move(empty + gpui::point(px(1.0), px(0.0)), None, Modifiers::default());
+        assert!(matches!(pointer.borrow().last(), Some(MapPointerEvent::Move { .. })), "{:?}", pointer.borrow());
+        cx.simulate_mouse_down(empty, left, Modifiers::default());
+        cx.simulate_mouse_up(empty, left, Modifiers::default());
+        let ground = view.read_with(cx, |v, _| v.ground_lon_lat_at(30.0, 30.0)).unwrap();
+        assert!(
+            matches!(pointer.borrow().last(), Some(MapPointerEvent::Click { lon_lat, feature: None, .. }) if *lon_lat == ground),
+            "{:?}",
+            pointer.borrow()
+        );
+
+        let at = centre(&view, cx);
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_mouse_down(at, left, Modifiers::default());
+        cx.simulate_mouse_up(at, left, Modifiers::default());
+        assert!(
+            matches!(pointer.borrow().last(), Some(MapPointerEvent::Click { feature: Some(f), .. }) if &*f.source == "blocks"),
+            "{:?}",
+            pointer.borrow()
+        );
+
+        let before = pointer.borrow().len();
+        cx.simulate_mouse_down(at, left, Modifiers::default());
+        cx.simulate_mouse_move(at + gpui::point(px(60.0), px(0.0)), left, Modifiers::default());
+        cx.simulate_mouse_up(at + gpui::point(px(60.0), px(0.0)), left, Modifiers::default());
+        assert_eq!(pointer.borrow().len(), before, "a pan is not a click: {:?}", pointer.borrow());
+    }
+
+    /// Box select (`set_box_select`): a Shift+drag is a `Box` on every
+    /// move and a final one with `done`, and the camera does not move; a
+    /// Shift+tap is a `Click` with `shift`. Off, a Shift+drag still tilts
+    /// or rotates and sends no box.
+    #[test]
+    fn a_shift_drag_selects_a_box_and_keeps_the_camera_when_box_select_is_on() {
+        let mut app = TestAppContext::single();
+        let (view, cx, _events) = hovering_window(&mut app);
+        let pointer = pointer_sink(&view, cx);
+        let (left, shift) = (gpui::MouseButton::Left, Modifiers { shift: true, ..Modifiers::default() });
+        let from = gpui::point(px(100.0), px(100.0));
+        let to = gpui::point(px(300.0), px(250.0));
+        view.update(cx, |v, _| {
+            v.set_pointer_events(true);
+            v.set_box_select(true);
+        });
+        let camera = view.read_with(cx, |v, _| *v.camera_control.camera());
+
+        cx.simulate_mouse_down(from, left, shift);
+        cx.simulate_mouse_move(from + gpui::point(px(50.0), px(40.0)), left, shift);
+        cx.simulate_mouse_move(to, left, shift);
+        cx.simulate_mouse_up(to, left, shift);
+        let events = pointer.borrow().clone();
+        let boxes: Vec<_> = events.iter().filter_map(|e| match e {
+            MapPointerEvent::Box { from, to, corners, done } => Some((*from, *to, corners.is_some(), *done)),
+            _ => None,
+        }).collect();
+        assert_eq!(boxes.len(), 3, "two moves and the release: {events:?}");
+        assert_eq!(boxes.last(), Some(&((100.0, 100.0), (300.0, 250.0), true, true)), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, MapPointerEvent::Click { .. })), "a box is not a click: {events:?}");
+        assert_eq!(view.read_with(cx, |v, _| *v.camera_control.camera()), camera, "the camera stayed");
+
+        pointer.borrow_mut().clear();
+        cx.simulate_mouse_down(from, left, shift);
+        cx.simulate_mouse_up(from, left, shift);
+        assert!(matches!(pointer.borrow().last(), Some(MapPointerEvent::Click { shift: true, .. })), "{:?}", pointer.borrow());
+
+        pointer.borrow_mut().clear();
+        view.update(cx, |v, _| v.set_box_select(false));
+        cx.simulate_mouse_down(from, left, shift);
+        cx.simulate_mouse_move(to, left, shift);
+        cx.simulate_mouse_up(to, left, shift);
+        assert!(!pointer.borrow().iter().any(|e| matches!(e, MapPointerEvent::Box { .. })), "{:?}", pointer.borrow());
+    }
+
+    /// While a shape is drawn, a double-click finishes it instead of
+    /// zooming: `set_double_click_zoom(false)` keeps the camera and still
+    /// announces the `DoubleClick`.
+    #[test]
+    fn double_click_zoom_can_be_turned_off_and_still_announces_the_double_click() {
+        let mut app = TestAppContext::single();
+        let (view, cx, _events) = hovering_window(&mut app);
+        let pointer = pointer_sink(&view, cx);
+        view.update(cx, |v, _| {
+            v.set_pointer_events(true);
+            v.set_double_click_zoom(false);
+        });
+        let camera = view.read_with(cx, |v, _| *v.camera());
+        let at = gpui::point(px(30.0), px(30.0));
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_event(gpui::MouseDownEvent { position: at, modifiers: Modifiers::default(), button: gpui::MouseButton::Left, click_count: 2, first_mouse: false });
+        cx.simulate_event(gpui::MouseUpEvent { position: at, modifiers: Modifiers::default(), button: gpui::MouseButton::Left, click_count: 2 });
+        settle(cx);
+        assert!(pointer.borrow().iter().any(|e| matches!(e, MapPointerEvent::DoubleClick { .. })), "{:?}", pointer.borrow());
+        assert_eq!(view.read_with(cx, |v, _| *v.camera()), camera, "no zoom");
+    }
+
+    /// An immediate source is drawn and hit-tested by the push itself: in
+    /// the same update, before any bake could land, a point pushed under
+    /// the cursor is what the cursor is on. An ordinary source is not yet.
+    #[test]
+    fn an_immediate_source_is_hit_in_the_push_that_wrote_it() {
+        let mut app = TestAppContext::single();
+        let (view, cx, _events) = hovering_window(&mut app);
+        let at = centre(&view, cx);
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        const PIN: &str = r#"{"type":"FeatureCollection","features":[{"type":"Feature","id":"a",
+            "geometry":{"type":"Point","coordinates":[103.85,1.30]},"properties":{}}]}"#;
+        let hits = view.update(cx, |v, cx| {
+            v.set_source("late", PIN, cx).unwrap();
+            let late = v.feature_at(x, y).map(|f| f.source.to_string());
+            v.set_source_immediate("pins", true);
+            v.set_source("pins", PIN, cx).unwrap();
+            let now = v.feature_at(x, y).map(|f| f.source.to_string());
+            (late, now)
+        });
+        assert_eq!(hits, (Some("blocks".into()), Some("pins".into())));
     }
 
     /// The view's centre, where the square is, in window pixels.

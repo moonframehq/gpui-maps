@@ -618,17 +618,24 @@ mod tests {
     }
 
     #[test] fn a_all_tiles_arrive_and_nothing_is_missing() {
-        let (out, _, _) = run(FakeSource::fixture(Duration::from_millis(50)), 20, |_| {});
+        // A 5 s tile deadline, not the shared 200 ms (the F5 pattern test d
+        // uses): on a loaded CI runner (the whole lib suite in parallel) a
+        // tile -- a 50 ms fake fetch, its cache write and debug decode, on 2
+        // workers -- took over 200 ms and was named missing (CI #245,
+        // 2026-12-05). This test asks whether every tile arrives; naming a
+        // tile at its deadline is `b_a_tile_that_never_arrives_is_named_on_exactly_the_frames_that_need_it`'s.
+        // A passing run never waits for the deadline, so it costs nothing.
+        let (out, _, _) = run(FakeSource::fixture(Duration::from_millis(50)), 20, |o| o.tile_timeout = Duration::from_secs(5));
         assert!(out.iter().all(|o| o.as_ref().unwrap().missing.is_empty()));
-        // Deviation from the brief's 60 ms (ruling C1), widened again for
-        // load (F5): `run` renders nothing between frames, so a tile
-        // first needed at n + 5 is released at frame n and needed ~0 ms
-        // later; that frame waits its 50 ms fetch plus a 5-7 ms debug
-        // decode (62 and 68 ms seen idle). The bound is "about one fetch,
-        // never the 200 ms deadline", with room for a loaded machine; the
-        // look-ahead proof is `the_lookahead_hides_fetch_latency_behind_render_time`.
+        // `run` renders nothing between frames, so a tile first needed at
+        // n + 5 is released at frame n and needed ~0 ms later: that frame
+        // waits a full fetch (62 and 68 ms seen idle) whatever the
+        // look-ahead does. So this bound proves no look-ahead (that is
+        // `the_lookahead_hides_fetch_latency_behind_render_time`); it checks
+        // that no late frame comes near the deadline -- half of it, with
+        // room for a loaded machine.
         let waits: Vec<u128> = out.iter().map(|o| o.as_ref().unwrap().waited.as_millis()).collect();
-        assert!(out[10..].iter().all(|o| o.as_ref().unwrap().waited < Duration::from_millis(150)), "the look-ahead should have filled: {waits:?}");
+        assert!(out[10..].iter().all(|o| o.as_ref().unwrap().waited < Duration::from_millis(2_500)), "a late frame waited near the deadline: {waits:?}");
     }
     #[test] fn b_a_tile_that_never_arrives_is_named_on_exactly_the_frames_that_need_it() {
         let reqs = requests(20);

@@ -55,4 +55,9 @@ ulimit -n 65536
 export MALLOC_ARENA_MAX=2
 cargo test --locked --lib
 
+# `draw` is off by default, so the run above neither compiles nor tests it.
+# Only its own tests run here: the rest of the lib was tested above.
+echo "check-linux: draw feature tests"
+cargo test --locked --lib --features draw -- draw::
+
 echo "check-linux: ok"

@@ -50,8 +50,8 @@ need_target() {
   fi
 }
 
-echo "clippy.sh: root --all-targets --features orbits,clickhouse-demo"
-cargo clippy --quiet --all-targets --features orbits,clickhouse-demo -- -D warnings
+echo "clippy.sh: root --all-targets --features orbits,clickhouse-demo,draw"
+cargo clippy --quiet --all-targets --features orbits,clickhouse-demo,draw -- -D warnings
 
 # The Explorer's pure document crate: its own workspace, so the root run
 # above never lints it. Cheap (serde only), so always.
