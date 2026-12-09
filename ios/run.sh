@@ -24,6 +24,10 @@ PROFILE_DIR=debug
 BUNDLE_ID=dev.gpuimaps.iosdemo
 APP=target/gpui-map.app
 
+# Pin the target dir as `run-device.sh` does: a `CARGO_TARGET_DIR` or a
+# `target-dir` in cargo's config would otherwise put the binary somewhere
+# the `cp` below does not look.
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --target "$TARGET"
 
 rm -rf "$APP"
