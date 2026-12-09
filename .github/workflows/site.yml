@@ -60,6 +60,17 @@ jobs:
           mkdir -p _site
           cp -R site/. _site/
           cp -R web/dist _site/demo
+      # The census demo's block-group pack (`?census=us_bg_2023`, 41 MB):
+      # too big for git, so it lives on the `data-census-2023` pre-release
+      # (a pre-release never becomes "latest", which the Studio download
+      # links use). Pinned by checksum; the demo reads it by Range requests.
+      - name: Census pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _site/demo/census
+          gh release download data-census-2023 -R "$GITHUB_REPOSITORY" -p us_bg_2023.bgpk -D _site/demo/census
+          echo "bc72aca39bad5181e8e200c46d74bc50156927b3a9231b0ef1117622ce765d31  _site/demo/census/us_bg_2023.bgpk" | shasum -a 256 -c
           # The Changelog page (site/changelog.html) renders this file.
           cp CHANGELOG.md _site/CHANGELOG.md
       - uses: actions/upload-pages-artifact@v3
