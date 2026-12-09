@@ -282,3 +282,66 @@ if (term) {
     io.observe(term);
   }
 }
+
+// The gallery's Studio cards: a click shows a small popover by the card
+// (what Studio is, and the two downloads) instead of leaving for the
+// homepage's download section. Without JavaScript the card is still a link
+// to that section. Closes on Escape, a click outside, or scrolling away.
+const studioCards = document.querySelectorAll('.gal-card[href$="#studio"]');
+if (studioCards.length) {
+  const ja = document.documentElement.lang === "ja";
+  const dl = "https://github.com/swatmobility/gpui-maps/releases/latest/download/SWAT-Studio-macOS-";
+  const t = ja
+    ? { text: "この地図は SWAT Studio で開けます。エンジンのデモをまとめて収録した無料の Mac アプリです。", arm: "Apple シリコン版", intel: "Intel Mac 版", more: "詳しく", note: "無料のベータ版。macOS 13 以降。" }
+    : { text: "This map opens in SWAT Studio, the free Mac app with all of the engine's demos.", arm: "Download for Apple silicon", intel: "Intel Mac", more: "More about Studio", note: "Free beta. macOS 13 or later." };
+  const pop = document.createElement("div");
+  pop.className = "studio-pop";
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", "SWAT Studio");
+  pop.hidden = true;
+  const p = document.createElement("p");
+  p.textContent = t.text;
+  const row = document.createElement("p");
+  row.className = "studio-pop-row";
+  const link = (cls, href, label) => {
+    const a = document.createElement("a");
+    a.className = cls; a.href = href; a.textContent = label;
+    return a;
+  };
+  row.append(link("btn-dark", dl + "arm64.zip", t.arm), link("btn-line", dl + "x86_64.zip", t.intel));
+  const foot = document.createElement("p");
+  foot.className = "note";
+  foot.append(t.note + " ", link("", studioCards[0].getAttribute("href"), t.more));
+  pop.append(p, row, foot);
+  document.body.append(pop);
+
+  let owner = null;
+  const close = () => { pop.hidden = true; owner = null; };
+  const place = (card) => {
+    const r = card.getBoundingClientRect();
+    const w = Math.min(320, document.documentElement.clientWidth - 32);
+    pop.style.width = w + "px";
+    const left = Math.max(16, Math.min(r.left + r.width / 2 - w / 2, document.documentElement.clientWidth - w - 16));
+    pop.style.left = left + window.scrollX + "px";
+    // Over the card's lower half, so it reads as belonging to that card.
+    pop.style.top = r.top + window.scrollY + Math.min(r.height * 0.45, 200) + "px";
+  };
+  for (const card of studioCards) {
+    card.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      e.preventDefault();
+      if (owner === card) { close(); return; }
+      owner = card;
+      pop.hidden = false;
+      place(card);
+      pop.querySelector(".btn-dark").focus({ preventScroll: true });
+    });
+  }
+  document.addEventListener("click", (e) => {
+    if (!pop.hidden && !e.target.closest(".studio-pop, .gal-card")) close();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !pop.hidden) { const c = owner; close(); c.focus(); }
+  });
+  window.addEventListener("resize", () => { if (owner) place(owner); });
+}

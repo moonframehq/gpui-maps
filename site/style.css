@@ -326,6 +326,11 @@ html:lang(ja) {
 .gal-title { font-weight: 600; }
 .gal-blurb { color: var(--ink-2); font-size: 15px; line-height: 1.4; flex: 1; }
 .gal-go { color: var(--atmo-ink); font-size: 15px; }
+.studio-pop { position: absolute; z-index: 20; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); color: var(--ink); box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18); font-size: 15px; line-height: 1.4; }
+.studio-pop p { margin: 0; }
+.studio-pop-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 10px !important; }
+.studio-pop-row a { padding: 8px 14px; font-size: 14px; }
+.studio-pop .note { font-size: 13px; }
 .gal-credit { color: var(--ink-2); font-size: 14px; margin-top: 40px; }
 @media (max-width: 640px) {
   .gallery { padding: 36px 0 56px; }
