@@ -20888,21 +20888,6 @@ fn report_paint_phases(frame: u64) {
     }
 }
 
-// `Element`'s own supertrait bound (`pub trait Element: 'static + IntoElement`)
-// requires this: `MapViewElement` (below) delegates to `MapView`'s `Element`
-// methods via `gpui::Element::<method>(view, ...)` with `view: &mut MapView`,
-// which only typechecks if `MapView: Element`, which in turn only typechecks
-// if `MapView: IntoElement`. This impl is not how `MapView` normally reaches
-// the screen in practice (that's `MapViewElement`/`Render` below, which is
-// what a window root or a `.child(...)` call should use), but it cannot be
-// removed while `MapView` implements `Element` directly.
-impl gpui::IntoElement for MapView {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// Bridges `MapView` (a `gpui::Element`, so it can own persistent
 /// wgpu/native-layer state across frames — see the module doc comment on
 /// `GpuState`) into gpui's `Render`-based entity/window-root machinery, which
@@ -20986,13 +20971,6 @@ impl gpui::Element for MapViewElement {
                 cx,
             )
         })
-    }
-}
-
-impl gpui::IntoElement for MapViewElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

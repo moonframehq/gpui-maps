@@ -185,7 +185,7 @@ gltf = { version = "1.4", default-features = false, features = ["utils", "names"
 # `gpui::` path reads as before. Pinned exactly because the snapshots break
 # API from week to week; a consumer must pin the same version (0.7.0 of this
 # crate is the move from gpui 0.2.2, see CHANGELOG.md).
-gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui = "=0.3.0"
 anyhow = "1"
 geo-types = "0.7"
 glyphon = "0.12"
@@ -392,7 +392,7 @@ swat-maps-doc = { package = "swat-maps-doc", path = "swat-maps-doc" }
 # tree -- focus included -- rather than a hand-called handler. A
 # dev-dependency, so a consumer linking `gpui-maps` never gains it; the cost
 # is that cargo unifies the feature into this package's example builds too.
-gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 # gpui-pre's `Application` has no platform of its own: the examples get one
 # from `gpui_platform::application()` / `gpui_platform::headless()`. The
 # library never opens an application, so this is a dev-dependency.
@@ -401,7 +401,7 @@ gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] 
 # label, button caption and number draws NOTHING in a real window (the test
 # platform never rasterises glyphs, so no unit test notices). The only sign
 # is one `log::warn!` that nothing in the gallery prints.
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit"] }
+gpui-platform = { package = "gpui_platform", version = "=0.3.0", features = ["font-kit"] }
 # Kept ONLY so `agrees_with_mvt_reader_coordinate_for_coordinate` can hold
 # this crate's own decoder against the one it replaced. `src/mvt.rs` parses
 # MVT itself now: `mvt-reader` sizes every ring for the WHOLE feature, which
